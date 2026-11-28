@@ -1647,3 +1647,87 @@ async fn shutdown_timeout_does_not_revive_a_reset_source() {
     assert_eq!(snapshot.shutdown_timeouts, 1);
     assert_eq!(snapshot.translations_skipped, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn translation_finishing_as_shutdown_times_out_resolves_only_once() {
+    // The translation and the shutdown timeout end at the same virtual instant: the translation
+    // task emits Translated while the dispatcher, which polls its shutdown signal first, reports
+    // the same job as skipped. Only one of the two may reach the sink.
+    let sink = Arc::new(CollectingSubtitleSink::new());
+    let pipeline = pipeline_with_config(
+        Arc::new(MockSttEngine::new(0.005, 1)),
+        Arc::new(DelayByUtteranceTranslator::new(|_| {
+            Duration::from_millis(500)
+        })),
+        sink.clone(),
+        |c| {
+            c.translation_deadline = Duration::from_mins(10);
+            c.shutdown_timeout = Duration::from_millis(500);
+        },
+    );
+    let stats = pipeline.stats_handle();
+    let (_pipeline, result) = run_with_events(pipeline, vec![connected(1), sine_frame(1, 0)]).await;
+    result.expect("run");
+
+    let entries = sink.entries().await;
+    assert_every_final_resolves_once(&entries);
+    assert_eq!(stats.snapshot().pending_translations, 0);
+}
+
+/// Collecting sink whose first `TranslationFailed` emit takes `delay` (tokio time).
+struct FirstFailureSlowSink {
+    inner: CollectingSubtitleSink,
+    delay: Duration,
+    delayed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl kotoha_core::domain::SubtitleSink for FirstFailureSlowSink {
+    async fn emit(&self, entry: kotoha_core::domain::SubtitleEntry) -> Result<(), CoreError> {
+        if entry.stage == SubtitleStage::TranslationFailed
+            && !self.delayed.swap(true, AtomicOrdering::SeqCst)
+        {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.emit(entry).await
+    }
+
+    async fn clear_source(&self, source: &str) -> Result<(), CoreError> {
+        self.inner.clear_source(source).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_timeout_resolves_a_job_still_in_the_job_channel() {
+    // One slot and a one-job queue: final 1 is in flight, final 3 overflows the queue and the
+    // dispatcher reports final 2 as skipped through a slow sink. Final 4 waits in the job channel
+    // until after the shutdown timeout fires, so only draining the channel can resolve it.
+    let sink = Arc::new(FirstFailureSlowSink {
+        inner: CollectingSubtitleSink::new(),
+        delay: Duration::from_millis(1_500),
+        delayed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pipeline = pipeline_with_config(
+        Arc::new(MockSttEngine::new(0.005, 1)),
+        Arc::new(DelayByUtteranceTranslator::new(|_| Duration::from_hours(1))),
+        sink.clone(),
+        |c| {
+            c.max_concurrent_translations = 1;
+            c.max_pending_translations = 1;
+            c.translation_deadline = Duration::from_mins(10);
+            c.shutdown_timeout = Duration::from_secs(1);
+        },
+    );
+    let stats = pipeline.stats_handle();
+    let mut events = vec![connected(1)];
+    events.extend((0..4).map(|seq| sine_frame(1, seq)));
+    let (_pipeline, result) = run_with_events(pipeline, events).await;
+    result.expect("run");
+
+    let entries = sink.inner.entries().await;
+    let skipped = assert_every_final_resolves_once(&entries);
+    assert_eq!(skipped, 4, "every final was skipped");
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.shutdown_timeouts, 1);
+    assert_eq!(snapshot.translations_skipped, 4);
+}
