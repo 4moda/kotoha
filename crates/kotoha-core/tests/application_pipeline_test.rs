@@ -1731,3 +1731,589 @@ async fn shutdown_timeout_resolves_a_job_still_in_the_job_channel() {
     assert_eq!(snapshot.shutdown_timeouts, 1);
     assert_eq!(snapshot.translations_skipped, 4);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Worker abort gaps at shutdown (#65).
+// ---------------------------------------------------------------------------------------------
+
+fn connected_source(conn_id: u64, source: &str) -> AudioInputEvent {
+    AudioInputEvent::SourceConnected {
+        conn_id,
+        source: source.to_owned(),
+        plugin_version: "0.1.0".to_owned(),
+    }
+}
+
+/// Entries of `source`, in emit order.
+fn entries_of<'a>(
+    entries: &'a [kotoha_core::domain::SubtitleEntry],
+    source: &str,
+) -> Vec<&'a kotoha_core::domain::SubtitleEntry> {
+    entries
+        .iter()
+        .filter(|e| e.speaker_key.source == source)
+        .collect()
+}
+
+/// Collecting sink that records every entry and then never returns from the first emit of a
+/// `FinalPendingTranslation` card.
+struct HangOnFirstPendingSink {
+    inner: CollectingSubtitleSink,
+    hung: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl kotoha_core::domain::SubtitleSink for HangOnFirstPendingSink {
+    async fn emit(&self, entry: kotoha_core::domain::SubtitleEntry) -> Result<(), CoreError> {
+        let hang = entry.stage == SubtitleStage::FinalPendingTranslation
+            && !self.hung.swap(true, AtomicOrdering::SeqCst);
+        self.inner.emit(entry).await?;
+        if hang {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    async fn clear_source(&self, source: &str) -> Result<(), CoreError> {
+        self.inner.clear_source(source).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_card_whose_emit_hangs_still_resolves_after_the_worker_is_aborted() {
+    // The worker is aborted at the shutdown timeout while it is still inside the emit of the
+    // pending card. The job must already be in the dispatcher's hands at that point, otherwise
+    // nothing would ever resolve the card that the sink has shown.
+    let sink = Arc::new(HangOnFirstPendingSink {
+        inner: CollectingSubtitleSink::new(),
+        hung: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pipeline = pipeline_with_config(
+        Arc::new(MockSttEngine::new(0.005, 1)),
+        Arc::new(DelayByUtteranceTranslator::new(|_| {
+            Duration::from_millis(10)
+        })),
+        sink.clone(),
+        |c| {
+            c.translation_deadline = Duration::from_mins(10);
+            c.shutdown_timeout = Duration::from_secs(1);
+        },
+    );
+    let stats = pipeline.stats_handle();
+    let (_pipeline, result) = run_with_events(pipeline, vec![connected(1), sine_frame(1, 0)]).await;
+    result.expect("run");
+
+    assert!(
+        sink.hung.load(AtomicOrdering::SeqCst),
+        "the pending card's emit hung"
+    );
+    let entries = sink.inner.entries().await;
+    assert_every_final_resolves_once(&entries);
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.shutdown_timeouts, 1);
+    assert_eq!(snapshot.pending_translations, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_waiting_for_a_full_job_channel_is_not_shown_as_pending() {
+    // One slot and a one-job channel. Source "a" fills the slot and the queue, and the dispatcher
+    // then reports a queued final as skipped through a slow sink, so it stops receiving for a
+    // while. Source "b" puts one final into the channel; its second final has to wait for room.
+    // The worker is aborted at the shutdown timeout while waiting: that final must not have been
+    // shown as pending, because no job exists for it.
+    let sink = Arc::new(FirstFailureSlowSink {
+        inner: CollectingSubtitleSink::new(),
+        delay: Duration::from_millis(1_500),
+        delayed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut pipeline = pipeline_with_config(
+        Arc::new(MockSttEngine::new(0.005, 1)),
+        Arc::new(DelayByUtteranceTranslator::new(|_| Duration::from_hours(1))),
+        sink.clone(),
+        |c| {
+            c.max_concurrent_translations = 1;
+            c.max_pending_translations = 1;
+            c.translation_deadline = Duration::from_mins(10);
+            c.shutdown_timeout = Duration::from_secs(1);
+        },
+    );
+    let stats = pipeline.stats_handle();
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { pipeline.run(rx).await });
+
+    tx.send(connected_source(1, "a")).await.unwrap();
+    for seq in 0..3 {
+        tx.send(source_frame(1, "a", seq)).await.unwrap();
+    }
+    wait_until(|| sink.delayed.load(AtomicOrdering::SeqCst)).await;
+
+    tx.send(connected_source(2, "b")).await.unwrap();
+    tx.send(source_frame(2, "b", 0)).await.unwrap();
+    tx.send(source_frame(2, "b", 1)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while entries_of(&sink.inner.entries().await, "b").is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first final of source b was emitted");
+    // Let the worker reach its second final.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(tx);
+    task.await.expect("join").expect("run");
+
+    let entries = sink.inner.entries().await;
+    let skipped = assert_every_final_resolves_once(&entries);
+    assert_eq!(skipped, 4, "a1, a2, a3 and b1 were all skipped");
+    let b_pending = entries_of(&entries, "b")
+        .iter()
+        .filter(|e| e.stage == SubtitleStage::FinalPendingTranslation)
+        .count();
+    assert_eq!(
+        b_pending, 1,
+        "the final still waiting for room in the job channel was never shown"
+    );
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.shutdown_timeouts, 1);
+    assert_eq!(snapshot.translations_skipped, 4);
+}
+
+/// STT engine whose streams return an Interim and the matching Final for every speech chunk,
+/// in one `accept_audio` call.
+#[derive(Default)]
+struct InterimAndFinalSttEngine {
+    next_utterance_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl kotoha_core::domain::SttEngine for InterimAndFinalSttEngine {
+    fn name(&self) -> &'static str {
+        "interim-and-final-stt"
+    }
+
+    fn create_stream(
+        &self,
+        speaker_key: SpeakerKey,
+        _src_lang: &LanguageCode,
+    ) -> Result<Box<dyn kotoha_core::domain::SttStream>, CoreError> {
+        Ok(Box::new(InterimAndFinalSttStream {
+            speaker_key,
+            next_utterance_id: Arc::clone(&self.next_utterance_id),
+        }))
+    }
+}
+
+struct InterimAndFinalSttStream {
+    speaker_key: SpeakerKey,
+    next_utterance_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl kotoha_core::domain::SttStream for InterimAndFinalSttStream {
+    fn accept_audio(
+        &mut self,
+        samples_16k_mono: &[f32],
+        timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        if samples_16k_mono.is_empty() {
+            return Ok(Vec::new());
+        }
+        let utterance_id =
+            UtteranceId(self.next_utterance_id.fetch_add(1, AtomicOrdering::SeqCst) + 1);
+        let event = |is_final| kotoha_core::domain::TranscriptEvent {
+            utterance_id,
+            speaker_key: self.speaker_key.clone(),
+            text: "spoken words".to_owned(),
+            is_final,
+            timestamp_ms,
+        };
+        Ok(vec![event(false), event(true)])
+    }
+
+    fn flush(
+        &mut self,
+        _timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A one-shot flag that threads can wait for without a tokio timer.
+///
+/// A test that blocks runtime worker threads on purpose cannot rely on tokio timers firing
+/// promptly, so it waits for these flags on the blocking pool instead (see
+/// [`Signal::wait_async`]).
+#[derive(Default)]
+struct Signal {
+    set: StdMutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+impl Signal {
+    fn set(&self) {
+        *self.set.lock().unwrap() = true;
+        self.cvar.notify_all();
+    }
+
+    fn is_set(&self) -> bool {
+        *self.set.lock().unwrap()
+    }
+
+    /// Blocks the calling thread until the flag is set, giving up after a minute.
+    #[allow(
+        clippy::significant_drop_tightening,
+        reason = "false positive: the guard is moved into `Condvar::wait_timeout_while`"
+    )]
+    fn wait(&self) -> bool {
+        let guard = self.set.lock().unwrap();
+        let (guard, _) = self
+            .cvar
+            .wait_timeout_while(guard, Duration::from_mins(1), |set| !*set)
+            .unwrap();
+        *guard
+    }
+
+    async fn wait_async(self: &Arc<Self>) {
+        let signal = Arc::clone(self);
+        let set = tokio::task::spawn_blocking(move || signal.wait())
+            .await
+            .unwrap();
+        assert!(set, "signal set in time");
+    }
+}
+
+/// A one-shot gate that a sink or STT stream blocks on synchronously (holding its thread, as a
+/// call stuck in blocking code would), with a [`Signal`] telling the test that it is blocked.
+#[derive(Default)]
+struct ThreadLatch {
+    entered: Arc<Signal>,
+    open: Signal,
+}
+
+impl ThreadLatch {
+    fn block(&self) {
+        self.entered.set();
+        self.open.wait();
+    }
+
+    fn release(&self) {
+        self.open.set();
+    }
+
+    fn is_entered(&self) -> bool {
+        self.entered.is_set()
+    }
+}
+
+/// Collecting sink that blocks its thread inside the first Interim emit of source "b" and the
+/// first `TranslationFailed` emit of source "a" until the test releases each latch, and signals
+/// `b_final` once a card other than an Interim has been emitted for source "b".
+#[derive(Default)]
+struct ThreadBlockingSink {
+    inner: CollectingSubtitleSink,
+    b_interim: ThreadLatch,
+    a_failure: ThreadLatch,
+    b_final: Arc<Signal>,
+}
+
+#[async_trait::async_trait]
+impl kotoha_core::domain::SubtitleSink for ThreadBlockingSink {
+    async fn emit(&self, entry: kotoha_core::domain::SubtitleEntry) -> Result<(), CoreError> {
+        let source = entry.speaker_key.source.clone();
+        let stage = entry.stage;
+        self.inner.emit(entry).await?;
+        if source == "b" && stage != SubtitleStage::Interim {
+            self.b_final.set();
+        }
+        if source == "b" && stage == SubtitleStage::Interim && !self.b_interim.is_entered() {
+            self.b_interim.block();
+        }
+        if source == "a"
+            && stage == SubtitleStage::TranslationFailed
+            && !self.a_failure.is_entered()
+        {
+            self.a_failure.block();
+        }
+        Ok(())
+    }
+
+    async fn clear_source(&self, source: &str) -> Result<(), CoreError> {
+        self.inner.clear_source(source).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_finishing_its_poll_after_the_shutdown_drain_reports_its_final_as_skipped() {
+    // `abort` does not preempt a task that is being polled on another thread. The worker of
+    // source "b" is held inside its Interim emit (blocking its thread) while the shutdown times
+    // out, the worker is aborted and the dispatcher drains the job channel; the dispatcher is
+    // then held inside a skip report while the worker resumes and reaches its final in the same
+    // poll. That final must not become a pending card that nobody resolves.
+    let sink = Arc::new(ThreadBlockingSink::default());
+    let translator = Arc::new(DelayByUtteranceTranslator::new(|_| Duration::from_hours(1)));
+    let captured = Arc::clone(&translator.captured_requests);
+    let mut pipeline = pipeline_with_config(
+        Arc::new(InterimAndFinalSttEngine::default()),
+        translator,
+        sink.clone(),
+        |c| {
+            c.translation_deadline = Duration::from_mins(10);
+            c.shutdown_timeout = Duration::from_millis(100);
+        },
+    );
+    let stats = pipeline.stats_handle();
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { pipeline.run(rx).await });
+
+    tx.send(connected_source(1, "a")).await.unwrap();
+    tx.send(source_frame(1, "a", 0)).await.unwrap();
+    wait_until(|| captured.lock().unwrap().len() == 1).await;
+    tx.send(connected_source(2, "b")).await.unwrap();
+    tx.send(source_frame(2, "b", 0)).await.unwrap();
+    // From here on a runtime thread is blocked, so the test waits without tokio timers.
+    sink.b_interim.entered.wait_async().await;
+
+    drop(tx);
+    // The shutdown times out, aborts the (still running) worker, and the dispatcher starts
+    // reporting the in-flight final of source "a" as skipped.
+    sink.a_failure.entered.wait_async().await;
+    sink.b_interim.release();
+    sink.b_final.wait_async().await;
+    sink.a_failure.release();
+    task.await.expect("join").expect("run");
+
+    let entries = sink.inner.entries().await;
+    assert_every_final_resolves_once(&entries);
+    let b = entries_of(&entries, "b");
+    assert_eq!(
+        b.len(),
+        2,
+        "source b got its Interim card and one final card"
+    );
+    assert_eq!(b[0].stage, SubtitleStage::Interim);
+    assert_eq!(
+        b[1].stage,
+        SubtitleStage::TranslationFailed,
+        "the final reached after the drain is reported as skipped, not as pending"
+    );
+    assert_eq!(
+        b[1].failure_reason.as_deref(),
+        Some(TRANSLATION_SKIPPED_REASON)
+    );
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.shutdown_timeouts, 1);
+    assert_eq!(snapshot.translations_skipped, 2);
+}
+
+/// STT engine whose first `accept_audio` call returns an Interim and whose later calls block
+/// (on the blocking pool) until the test releases `latch`.
+struct InterimThenHangSttEngine {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    latch: Arc<ThreadLatch>,
+}
+
+impl InterimThenHangSttEngine {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            latch: Arc::new(ThreadLatch::default()),
+        }
+    }
+}
+
+impl kotoha_core::domain::SttEngine for InterimThenHangSttEngine {
+    fn name(&self) -> &'static str {
+        "interim-then-hang-stt"
+    }
+
+    fn create_stream(
+        &self,
+        speaker_key: SpeakerKey,
+        _src_lang: &LanguageCode,
+    ) -> Result<Box<dyn kotoha_core::domain::SttStream>, CoreError> {
+        Ok(Box::new(InterimThenHangSttStream {
+            speaker_key,
+            calls: Arc::clone(&self.calls),
+            latch: Arc::clone(&self.latch),
+        }))
+    }
+}
+
+struct InterimThenHangSttStream {
+    speaker_key: SpeakerKey,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    latch: Arc<ThreadLatch>,
+}
+
+impl kotoha_core::domain::SttStream for InterimThenHangSttStream {
+    fn accept_audio(
+        &mut self,
+        _samples_16k_mono: &[f32],
+        timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        if self.calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+            return Ok(vec![kotoha_core::domain::TranscriptEvent {
+                utterance_id: UtteranceId(1),
+                speaker_key: self.speaker_key.clone(),
+                text: "spoken words".to_owned(),
+                is_final: false,
+                timestamp_ms,
+            }]);
+        }
+        self.latch.block();
+        Ok(Vec::new())
+    }
+
+    fn flush(
+        &mut self,
+        _timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn interim_card_of_a_worker_aborted_at_shutdown_is_resolved() {
+    // The STT call after the first Interim hangs, so the worker is aborted at the shutdown
+    // timeout with its utterance still open. Its Interim card must not stay on screen.
+    let stt = Arc::new(InterimThenHangSttEngine::new());
+    let latch = Arc::clone(&stt.latch);
+    let sink = Arc::new(CollectingSubtitleSink::new());
+    let mut pipeline = pipeline_with_config(
+        stt,
+        Arc::new(MockTranslator::new("mock", "[ja] ")),
+        sink.clone(),
+        |c| c.shutdown_timeout = Duration::from_millis(200),
+    );
+    let stats = pipeline.stats_handle();
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { pipeline.run(rx).await });
+    tx.send(connected(1)).await.unwrap();
+    tx.send(sine_frame(1, 0)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while sink.entries().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the Interim card was emitted");
+    tx.send(sine_frame(1, 1)).await.unwrap();
+    latch.entered.wait_async().await;
+    drop(tx);
+    let outcome = task.await;
+    latch.release();
+    outcome.expect("join").expect("run");
+
+    let entries = sink.entries().await;
+    assert_eq!(entries.len(), 2, "an Interim card and its resolution");
+    assert_eq!(entries[0].stage, SubtitleStage::Interim);
+    assert_eq!(entries[1].utterance_id, entries[0].utterance_id);
+    assert_eq!(entries[1].src_text, entries[0].src_text);
+    assert_eq!(
+        entries[1].stage,
+        SubtitleStage::TranslationFailed,
+        "the open Interim card is resolved when its worker is abandoned"
+    );
+    assert_eq!(
+        entries[1].failure_reason.as_deref(),
+        Some(TRANSLATION_SKIPPED_REASON)
+    );
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.shutdown_timeouts, 1);
+    assert_eq!(snapshot.synthesized_finals, 1);
+    assert_eq!(snapshot.translations_skipped, 1);
+}
+
+/// Collecting sink whose first `TranslationFailed` emit never returns.
+struct HangOnFirstFailureSink {
+    inner: CollectingSubtitleSink,
+    hung: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl kotoha_core::domain::SubtitleSink for HangOnFirstFailureSink {
+    async fn emit(&self, entry: kotoha_core::domain::SubtitleEntry) -> Result<(), CoreError> {
+        if entry.stage == SubtitleStage::TranslationFailed
+            && !self.hung.swap(true, AtomicOrdering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
+        self.inner.emit(entry).await
+    }
+
+    async fn clear_source(&self, source: &str) -> Result<(), CoreError> {
+        self.inner.clear_source(source).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pipeline_reused_after_an_abandoned_shutdown_keeps_translating_in_order() {
+    // Run 1 times out with one final in flight and one queued, and the sink hangs on the skip
+    // report of the first, so the dispatcher is abandoned before it reports the second. The
+    // hung report must not keep the source gate held from a detached task, and the final that
+    // was never resolved must not hold back the context window of run 2.
+    let translator = Arc::new(DelayByUtteranceTranslator::new(|id| {
+        if id <= 2 {
+            Duration::from_hours(1)
+        } else {
+            Duration::from_millis(10)
+        }
+    }));
+    let captured = Arc::clone(&translator.captured_requests);
+    let sink = Arc::new(HangOnFirstFailureSink {
+        inner: CollectingSubtitleSink::new(),
+        hung: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pipeline = pipeline_with_config(
+        Arc::new(MockSttEngine::new(0.005, 1)),
+        translator,
+        sink.clone(),
+        |c| {
+            c.max_concurrent_translations = 1;
+            c.translation_deadline = Duration::from_mins(10);
+            c.shutdown_timeout = Duration::from_secs(1);
+        },
+    );
+    let stats = pipeline.stats_handle();
+    let (mut pipeline, result) = run_with_events(
+        pipeline,
+        vec![connected(1), sine_frame(1, 0), sine_frame(1, 1)],
+    )
+    .await;
+    result.expect("run 1");
+    assert!(
+        sink.hung.load(AtomicOrdering::SeqCst),
+        "the skip report of run 1 hung"
+    );
+    assert_eq!(stats.snapshot().shutdown_timeouts, 1);
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        1,
+        "the second final of run 1 never started translating"
+    );
+
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { pipeline.run(rx).await });
+    tx.send(connected(1)).await.unwrap();
+    tx.send(sine_frame(1, 2)).await.unwrap();
+    wait_for_phase_c(&sink.inner, 1).await;
+    tx.send(sine_frame(1, 3)).await.unwrap();
+    wait_for_phase_c(&sink.inner, 2).await;
+    drop(tx);
+    task.await.expect("join").expect("run 2");
+
+    let entries = sink.inner.entries().await;
+    let translated: Vec<_> = entries
+        .iter()
+        .filter(|e| e.stage == SubtitleStage::Translated)
+        .collect();
+    assert_eq!(translated.len(), 2, "both finals of run 2 were translated");
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let history = &requests[2].context.recent_history;
+    assert_eq!(
+        history.len(),
+        1,
+        "the first final of run 2 entered the context window of the second"
+    );
+    assert_eq!(history[0].original_text, translated[0].src_text);
+    assert_eq!(stats.snapshot().shutdown_timeouts, 1);
+}
