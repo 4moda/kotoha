@@ -84,6 +84,22 @@
 //! grace period after the timeout; only a sink that hangs past it can lose them. Timeouts are
 //! counted in [`PipelineStats::shutdown_timeouts`].
 //!
+//! Aborting a worker never leaves a card that nobody resolves:
+//!
+//! - A final reaches the job channel *before* its `FinalPendingTranslation` card is emitted (the
+//!   worker reserves room in the channel without holding the gate, then sends and emits under
+//!   it), so every pending card of a final sent to translation has a job the dispatcher can
+//!   report.
+//! - On the shutdown signal the dispatcher closes the job channel and receives until it is
+//!   empty *and* no reserved slot is left, so a worker that is still finishing a poll on another
+//!   thread (`abort` does not preempt it) cannot slip a job in after the drain. A worker whose
+//!   reservation fails because the channel is closed reports that final as skipped itself.
+//! - The last `Interim` card of each speaker is tracked under the gate; after a timed-out
+//!   shutdown, `run()` reports every card still open (its worker was aborted mid-utterance) as
+//!   skipped, also within a grace period. It then starts a new epoch on every source (keeping
+//!   the context window), so nothing left over from this run can emit afterwards and a final that
+//!   was never resolved cannot hold back the context window of a later `run()`.
+//!
 //! Whenever a stream is dropped while an utterance is still open (idle timeout, STT error or
 //! panic), the last interim text is emitted as the utterance's final card so that no card stays
 //! stuck in [`SubtitleStage::Interim`].
@@ -117,7 +133,8 @@ use crate::application::translator_manager::TranslatorManager;
 use crate::domain::{
     AudioChunk, AudioInputEvent, ContextWindow, CoreError, ErrorScope, HistoryEntry, LanguageCode,
     MergedGlossary, PreFilter, Resampler, SpeakerKey, SttEngine, SttStream, SubtitleEntry,
-    SubtitleSink, SubtitleStage, TranscriptEvent, TranslationRequest, DEFAULT_HOTWORDS_SCORE,
+    SubtitleSink, SubtitleStage, TranscriptEvent, TranslationRequest, UtteranceId,
+    DEFAULT_HOTWORDS_SCORE,
 };
 
 /// Factory creating one stateful [`Resampler`] per speaker worker.
@@ -142,7 +159,8 @@ const CREATE_STREAM_BACKOFF_INITIAL: Duration = Duration::from_millis(100);
 /// Upper bound of the `create_stream` retry delay.
 const CREATE_STREAM_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// How long [`PipelineService::run`] waits, after [`PipelineConfig::shutdown_timeout`], for the
-/// dispatcher to report its unfinished finals as skipped before abandoning it.
+/// dispatcher to report its unfinished finals as skipped before abandoning it, and then again
+/// for the open `Interim` cards to be reported.
 const SHUTDOWN_RESOLVE_GRACE: Duration = Duration::from_secs(1);
 
 /// Configuration for [`PipelineService`].
@@ -171,10 +189,10 @@ pub struct PipelineConfig {
     pub speaker_queue_capacity: usize,
     /// Upper bound on how long [`PipelineService::run`] waits, after its input channel closes,
     /// for workers and queued translations to drain. Work still running afterwards (e.g. a hung
-    /// adapter) is abandoned, and every final not translated yet is reported with
-    /// [`TRANSLATION_SKIPPED_REASON`] (`run()` gives those reports a further grace period of
-    /// about a second). Keep it above `translation_deadline` so that a normal drain is rarely cut
-    /// short.
+    /// adapter) is abandoned, and every final not translated yet, as well as every `Interim` card
+    /// whose utterance never got a final, is reported with [`TRANSLATION_SKIPPED_REASON`]
+    /// (`run()` gives each of the two reporting steps a further grace period of about a second).
+    /// Keep it above `translation_deadline` so that a normal drain is rarely cut short.
     pub shutdown_timeout: Duration,
 }
 
@@ -205,8 +223,9 @@ pub struct PipelineStats {
     /// Utterances whose translation failed (error or translator panic) and were reported with
     /// [`SubtitleStage::TranslationFailed`].
     pub translation_failures: u64,
-    /// Finals skipped because they could not be translated within the deadline (reported with
-    /// [`TRANSLATION_SKIPPED_REASON`]). Not included in `translation_failures`.
+    /// Finals skipped because they could not be translated within the deadline or before a
+    /// timed-out shutdown (reported with [`TRANSLATION_SKIPPED_REASON`]). Not included in
+    /// `translation_failures`.
     pub translations_skipped: u64,
     /// STT errors from `create_stream`, `accept_audio`, or `flush`.
     pub stt_errors: u64,
@@ -219,7 +238,8 @@ pub struct PipelineStats {
     pub stt_queue_drops: u64,
     /// Speaker streams flushed and dropped by the idle timeout.
     pub idle_flushes: u64,
-    /// Final cards emitted from the last interim text because a stream was dropped mid-utterance.
+    /// Final cards emitted from the last interim text because a stream was dropped mid-utterance
+    /// (including the open `Interim` cards reported as skipped after a timed-out shutdown).
     pub synthesized_finals: u64,
     /// Failed `SubtitleSink::emit` / `clear_source` calls.
     pub sink_errors: u64,
@@ -385,16 +405,19 @@ struct SourceGate {
     next_commit: u64,
     /// Completed translations waiting for earlier ones (`None`: nothing to record).
     completed: BTreeMap<u64, Option<HistoryEntry>>,
+    /// Last `Interim` card emitted for each speaker whose utterance has no final card yet.
+    open_interims: HashMap<SpeakerKey, SubtitleEntry>,
 }
 
 impl SourceGate {
-    const fn new(context: ContextWindow) -> Self {
+    fn new(context: ContextWindow) -> Self {
         Self {
             epoch: 0,
             context,
             next_seq: 0,
             next_commit: 0,
             completed: BTreeMap::new(),
+            open_interims: HashMap::new(),
         }
     }
 
@@ -423,12 +446,41 @@ impl SourceGate {
         }
     }
 
+    /// Records that `entry` (an `Interim` card) is now the open card of its speaker.
+    fn open_interim(&mut self, entry: &SubtitleEntry) {
+        self.open_interims
+            .insert(entry.speaker_key.clone(), entry.clone());
+    }
+
+    /// Forgets the open `Interim` card of `utterance_id`, which has just got its final card.
+    fn settle_interim(&mut self, speaker_key: &SpeakerKey, utterance_id: UtteranceId) {
+        if self
+            .open_interims
+            .get(speaker_key)
+            .is_some_and(|open| open.utterance_id == utterance_id)
+        {
+            self.open_interims.remove(speaker_key);
+        }
+    }
+
     fn reset(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
+        // The open cards go away with `clear_source`, so they need no report.
+        let _cleared = self.fence();
         self.context.clear_history();
+    }
+
+    /// Starts a new epoch without clearing the context window or the cards, and returns the
+    /// `Interim` cards that were still open.
+    ///
+    /// Every worker, job and translation task of the old epoch becomes stale, so none of them can
+    /// emit or record a turn afterwards, and the commit order starts afresh (a job of the old
+    /// epoch that never resolved cannot hold back later turns).
+    fn fence(&mut self) -> Vec<SubtitleEntry> {
+        self.epoch = self.epoch.wrapping_add(1);
         self.next_seq = 0;
         self.next_commit = 0;
         self.completed.clear();
+        self.open_interims.drain().map(|(_, entry)| entry).collect()
     }
 }
 
@@ -689,9 +741,43 @@ impl PipelineService {
                     tracing::warn!("translation dispatcher did not stop in time; abandoning it");
                 }
             }
+            // An aborted worker may leave its utterance's Interim card open: report those cards
+            // too, and fence every source so that nothing of this run emits afterwards.
+            if tokio::time::timeout(SHUTDOWN_RESOLVE_GRACE, self.fence_sources())
+                .await
+                .is_err()
+            {
+                tracing::warn!("open interim cards could not be resolved in time; abandoning them");
+            }
         }
         self.stats.set_active_speaker_workers(0);
         Ok(())
+    }
+
+    /// After a timed-out shutdown: starts a new epoch on every source (see
+    /// [`SourceGate::fence`]) and reports each `Interim` card still open as a skipped final.
+    ///
+    /// Runs once every worker has been aborted and the dispatcher has stopped, so no new card can
+    /// open; the fence makes sure that a task still finishing a poll on another thread cannot emit
+    /// after this either.
+    async fn fence_sources(&self) {
+        for shared in self.sources.values() {
+            let mut gate = shared.gate.lock().await;
+            let open = gate.fence();
+            shared.epoch.store(gate.epoch, Ordering::Release);
+            for mut entry in open {
+                entry.stage = SubtitleStage::TranslationFailed;
+                entry.failure_reason = Some(TRANSLATION_SKIPPED_REASON.to_owned());
+                self.stats.synthesized_final();
+                self.stats.translation_skipped();
+                tracing::info!(
+                    utterance_id = entry.utterance_id.0,
+                    "open interim card resolved as skipped at shutdown"
+                );
+                emit_contained(&self.subtitle_sink, entry, &self.stats).await;
+            }
+            drop(gate);
+        }
     }
 
     fn on_dispatcher_exit(&self, res: Result<(), JoinError>) {
@@ -1300,6 +1386,19 @@ impl SpeakerWorker {
     /// gate so that a concurrent `SourceReset` either precedes the emit (suppressing it) or
     /// follows it (clearing it).
     ///
+    /// A final that goes to translation reaches the job channel *before* its
+    /// `FinalPendingTranslation` card is emitted, so the worker can be aborted at any `.await`
+    /// without leaving a pending card that the dispatcher does not know about:
+    ///
+    /// 1. `reserve()` waits for room in the job channel without holding the gate (the dispatcher
+    ///    takes the gate to resolve jobs before it receives more, so waiting under the gate could
+    ///    deadlock). Aborted here, the worker has emitted nothing for this final.
+    /// 2. Under the gate, `reserve_seq` and `permit.send` run with no `.await` in between, then
+    ///    the card is emitted. Aborted during that emit, the job is already queued and resolves
+    ///    normally; its result is emitted under the same gate, so after the pending card.
+    /// 3. If the dispatcher has stopped (its receiver is closed), `reserve()` fails and the final
+    ///    is reported as skipped right away instead of being shown as pending.
+    ///
     /// Takes `&mut self` only so that the future is `Send`: `&Self` is not, because the owned
     /// `SttStream` is `Send` but not `Sync`.
     #[allow(
@@ -1312,60 +1411,73 @@ impl SpeakerWorker {
             if self.discarded.load(Ordering::Acquire) {
                 return;
             }
+            let translate = event.is_final && deps.pre_filter.should_translate(&event.text);
+            // Before the gate: see step 1 above.
+            let permit = if translate {
+                Some(deps.jobs.reserve().await)
+            } else {
+                None
+            };
             let mut gate = self.source.gate.lock().await;
             if gate.epoch != self.epoch {
                 return;
             }
-            let stage = if event.is_final {
-                SubtitleStage::FinalPendingTranslation
-            } else {
-                SubtitleStage::Interim
-            };
-            let entry = SubtitleEntry {
+            let mut entry = SubtitleEntry {
                 utterance_id: event.utterance_id,
                 speaker_key: event.speaker_key.clone(),
                 speaker_name: self.speaker_name.clone(),
                 speaker_color: self.speaker_color.clone(),
                 src_text: event.text.clone(),
                 translated_text: None,
-                stage,
+                stage: if event.is_final {
+                    SubtitleStage::FinalPendingTranslation
+                } else {
+                    SubtitleStage::Interim
+                },
                 failure_reason: None,
                 timestamp_ms: event.timestamp_ms,
             };
-            emit_contained(&deps.sink, entry, &deps.stats).await;
-
-            if !event.is_final || !deps.pre_filter.should_translate(&event.text) {
-                continue;
+            if event.is_final {
+                gate.settle_interim(&event.speaker_key, event.utterance_id);
+            } else {
+                gate.open_interim(&entry);
             }
-            let seq = gate.reserve_seq();
-            let context = gate.context.snapshot();
-            drop(gate);
-
-            let job = TranslationJob {
-                source: Arc::clone(&self.source),
-                epoch: self.epoch,
-                seq,
-                req: TranslationRequest {
-                    utterance_id: event.utterance_id,
-                    speaker_key: event.speaker_key,
-                    speaker_name: self.speaker_name.clone(),
-                    text: event.text,
-                    src_lang: deps.src_lang.clone(),
-                    tgt_lang: deps.tgt_lang.clone(),
-                    context,
-                },
-                speaker_name: self.speaker_name.clone(),
-                speaker_color: self.speaker_color.clone(),
-                timestamp_ms: event.timestamp_ms,
-                finalized_at: Instant::now(),
-            };
-            if let Err(mpsc::error::SendError(job)) = deps.jobs.send(job).await {
-                // The dispatcher is gone; keep the context window's commit order moving.
-                let mut gate = job.source.gate.lock().await;
-                if gate.epoch == job.epoch {
-                    gate.complete(job.seq, None);
+            match permit {
+                None => {}
+                Some(Ok(permit)) => {
+                    let seq = gate.reserve_seq();
+                    permit.send(TranslationJob {
+                        source: Arc::clone(&self.source),
+                        epoch: self.epoch,
+                        seq,
+                        req: TranslationRequest {
+                            utterance_id: event.utterance_id,
+                            speaker_key: event.speaker_key,
+                            speaker_name: self.speaker_name.clone(),
+                            text: event.text,
+                            src_lang: deps.src_lang.clone(),
+                            tgt_lang: deps.tgt_lang.clone(),
+                            context: gate.context.snapshot(),
+                        },
+                        speaker_name: self.speaker_name.clone(),
+                        speaker_color: self.speaker_color.clone(),
+                        timestamp_ms: event.timestamp_ms,
+                        finalized_at: Instant::now(),
+                    });
+                }
+                Some(Err(_closed)) => {
+                    // The dispatcher has stopped (shutdown timeout): see step 3 above.
+                    deps.stats.translation_skipped();
+                    tracing::info!(
+                        utterance_id = event.utterance_id.0,
+                        "translation skipped (dispatcher stopped)"
+                    );
+                    entry.stage = SubtitleStage::TranslationFailed;
+                    entry.failure_reason = Some(TRANSLATION_SKIPPED_REASON.to_owned());
                 }
             }
+            emit_contained(&deps.sink, entry, &deps.stats).await;
+            drop(gate);
         }
     }
 }
@@ -1527,6 +1639,10 @@ impl TranslationDispatcher {
         mut pending: VecDeque<TranslationJob>,
         in_flight_jobs: &mut HashMap<tokio::task::Id, TranslationJob>,
     ) {
+        // From now on no `reserve()` succeeds (workers report such finals as skipped
+        // themselves). A worker that already holds a permit may still send with it, even after
+        // being aborted, while it is being polled on another thread.
+        rx.close();
         while let Ok(job) = rx.try_recv() {
             pending.push_back(job);
         }
@@ -1534,6 +1650,13 @@ impl TranslationDispatcher {
             self.skip(job).await;
         }
         for job in pending {
+            self.skip(job).await;
+        }
+        // `recv()` returns `None` only once the buffer is empty and every outstanding permit has
+        // been used or dropped, so no job sent with a permit taken before `close()` is lost.
+        // Every worker has exited or been aborted by now, so each permit goes away at its
+        // holder's next `.await` at the latest.
+        while let Some(job) = rx.recv().await {
             self.skip(job).await;
         }
     }
@@ -1563,10 +1686,12 @@ impl TranslationDispatcher {
         }
         let sink = Arc::clone(&self.sink);
         let stats = self.stats.clone();
-        if let Err(err) =
-            tokio::spawn(async move { finish_job(job, JobOutcome::Skipped, &sink, &stats).await })
-                .await
-        {
+        let handle =
+            tokio::spawn(async move { finish_job(job, JobOutcome::Skipped, &sink, &stats).await });
+        // If the dispatcher is abandoned while the sink hangs, the report goes with it instead of
+        // holding the source gate from a detached task.
+        let _abort_guard = AbortOnDrop(handle.abort_handle());
+        if let Err(err) = handle.await {
             if err.is_panic() {
                 self.stats.task_panic();
                 tracing::error!("subtitle sink panicked while reporting a skipped translation");
@@ -1648,6 +1773,8 @@ async fn finish_job(
     let mut gate = source.gate.lock().await;
     // A reset source is never revived, and a final resolves only once: at shutdown the
     // dispatcher may report a job as skipped while its translation task is still running.
+    // The epoch check is also what keeps a task of an abandoned run quiet once `run()` has
+    // fenced the source (`is_resolved` alone would not, since the fence restarts the sequence).
     if gate.epoch != epoch || gate.is_resolved(seq) {
         return;
     }
