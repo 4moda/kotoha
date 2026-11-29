@@ -23,7 +23,7 @@ pub trait LocalNmtBackend: Send + Sync {
     fn translate(&self, params: LocalTranslateParams<'_>) -> Result<String, CoreError>;
 }
 
-/// Native CTranslate2 (`ct2rs`) backend enabled via `--features native-ct2`.
+/// Native `CTranslate2` (`ct2rs`) backend enabled via `--features native-ct2`.
 #[cfg(feature = "native-ct2")]
 pub mod native {
     use std::path::Path;
@@ -49,7 +49,7 @@ pub mod native {
     }
 
     impl Ct2NativeBackend {
-        /// Loads a CTranslate2 model directory using `ct2rs::Translator::new`.
+        /// Loads a `CTranslate2` model directory using `ct2rs::Translator::new`.
         pub fn new(
             model_dir: &Path,
             device: ResolvedDevice,

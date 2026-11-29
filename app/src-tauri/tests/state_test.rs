@@ -57,7 +57,7 @@ async fn app_state_serializes_runtime_snapshot_matching_tauri_bridge_ts() {
     assert_eq!(json["overlay_visible"], true);
     assert_eq!(json["wizard_completed"], false);
 
-    assert_eq!(json["glossary"]["profiles"][0]["id"], "my-profile");
+    assert_eq!(json["glossary"]["profiles"][0]["id"], "my-profile-en-ja");
     assert_eq!(json["glossary"]["profiles"][0]["name"], "My Profile");
     assert_eq!(json["glossary"]["profiles"][0]["src_lang"], "en");
     assert_eq!(json["glossary"]["profiles"][0]["tgt_lang"], "ja");
@@ -464,6 +464,41 @@ async fn non_ascii_glossary_profile_names_receive_distinct_deterministic_ids_and
         .find(|p| p.name == "一般")
         .unwrap();
     assert_eq!(general_reloaded.id, general.id);
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn same_name_glossary_profiles_with_different_pairs_get_distinct_ids_and_file_paths() {
+    let data_dir = unique_temp_dir("kotoha_tauri_same_name_glossary");
+    let glossary_dir = data_dir.join("glossaries");
+    fs::create_dir_all(&glossary_dir).unwrap();
+    fs::write(
+        glossary_dir.join("a_en_ja.toml"),
+        "name = \"eve-online\"\nsrc_lang = \"en\"\ntgt_lang = \"ja\"\n\n[terms]\n\"Ferox\" = \"フェロックス\"\n",
+    )
+    .unwrap();
+    fs::write(
+        glossary_dir.join("b_ja_en.toml"),
+        "name = \"eve-online\"\nsrc_lang = \"ja\"\ntgt_lang = \"en\"\n\n[terms]\n\"フェロックス\" = \"Ferox\"\n",
+    )
+    .unwrap();
+
+    let state = AppState::new(&data_dir).expect("same name with different pairs must load");
+    let snap = state.snapshot().await;
+    let profiles: Vec<_> = snap
+        .glossary
+        .profiles
+        .iter()
+        .filter(|p| p.name == "eve-online")
+        .collect();
+    assert_eq!(profiles.len(), 2, "both language pairs must be listed");
+    assert_ne!(profiles[0].id, profiles[1].id, "ids must be distinct");
+    assert!(profiles[0].file_path.is_some() && profiles[1].file_path.is_some());
+    assert_ne!(
+        profiles[0].file_path, profiles[1].file_path,
+        "file paths must be distinct"
+    );
 
     let _ = fs::remove_dir_all(&data_dir);
 }

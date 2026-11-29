@@ -166,6 +166,14 @@ async fn http_translators_block_redirects_on_api_key_endpoints_bound_response_si
     let gas_t = GasWebhookTranslator::new(&gas_cfg).unwrap();
     assert!(!format!("{gas_cfg:?}").contains("ultra-secret-gas"));
     assert!(!format!("{gas_t:?}").contains("ultra-secret-gas"));
+    assert!(
+        !format!("{gas_cfg:?}").contains("script.google.com/macros/s/1/exec"),
+        "GAS config Debug output must not contain the endpoint URL"
+    );
+    assert!(
+        !format!("{gas_t:?}").contains("script.google.com/macros/s/1/exec"),
+        "GAS translator Debug output must not contain the endpoint URL"
+    );
 
     // Factory constructs all HTTP providers and rejects invalid config cleanly
     let secrets = Arc::new(

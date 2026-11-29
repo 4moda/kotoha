@@ -39,8 +39,8 @@ impl GlossaryManager {
 
     /// Creates a [`GlossaryManager`] pre-populated with in-memory `profiles`.
     ///
-    /// Rejects duplicate profile names (with the same `(src_lang, tgt_lang)` pair or name collision)
-    /// via [`Self::from_profiles_checked`]; by default all loaded profiles are enabled in slice order
+    /// Rejects duplicate profiles (same name and same language pair; the same name with a
+    /// different language pair is allowed); by default all loaded profiles are enabled in slice order
     /// unless overridden via [`Self::set_enabled_profiles`] or [`Self::apply_settings`].
     pub fn from_profiles_checked(
         src_lang: LanguageCode,
@@ -327,13 +327,21 @@ impl GlossaryManager {
 
     /// Transactionally reloads profiles from `dir`, pushes into `pipeline`, and commits the new
     /// state onto `self` only if `sync_pipeline` succeeds (rolling back cleanly on error).
+    ///
+    /// Directory reads run on `tokio::task::spawn_blocking` so the async runtime is not stalled
+    /// by synchronous file I/O; hence `repo` is shared as an [`Arc`].
     pub async fn reload_dir_and_sync_pipeline(
         &mut self,
-        repo: &dyn GlossaryRepository,
+        repo: Arc<dyn GlossaryRepository>,
         dir: &Path,
         pipeline: &mut PipelineService,
     ) -> Result<(), CoreError> {
-        let candidate_profiles = repo.load_dir(dir)?;
+        let dir_owned = dir.to_path_buf();
+        let candidate_profiles = tokio::task::spawn_blocking(move || repo.load_dir(&dir_owned))
+            .await
+            .map_err(|_| {
+                CoreError::Glossary("glossary reload task failed to complete".to_owned())
+            })??;
         ensure_unique_profile_names(&candidate_profiles)?;
         let candidate_enabled = if self.explicit_selection {
             self.enabled_profiles.clone()
@@ -423,11 +431,13 @@ impl GlossaryManager {
 }
 
 fn ensure_unique_profile_names(profiles: &[GlossaryProfile]) -> Result<(), CoreError> {
+    // Uniqueness key is (name, src_lang, tgt_lang), matching `upsert_profile`, so the same
+    // profile name may exist for different language pairs (e.g. en->ja and ja->en).
     let mut seen = HashSet::new();
     for profile in profiles {
-        if !seen.insert(&profile.name) {
+        if !seen.insert((&profile.name, &profile.src_lang, &profile.tgt_lang)) {
             return Err(CoreError::Glossary(format!(
-                "duplicate glossary profile name '{}' found",
+                "duplicate glossary profile '{}' for the same language pair found",
                 profile.name
             )));
         }

@@ -417,7 +417,7 @@ pub struct AppState {
     settings_save_blocked: bool,
     language_pair_tx: watch::Sender<(LanguageCode, LanguageCode)>,
     glossary_manager: Arc<RwLock<GlossaryManager>>,
-    glossary_file_paths: RwLock<HashMap<String, String>>,
+    glossary_file_paths: RwLock<GlossaryFilePaths>,
     connection_status: RwLock<ConnectionStatusDto>,
     overlay_visible: RwLock<bool>,
     subtitles: Mutex<VecDeque<SubtitleEntry>>,
@@ -1069,10 +1069,12 @@ impl AppState {
             .profiles()
             .iter()
             .map(|profile| {
-                let id = slugify_profile_id(&profile.name);
+                let id = glossary_profile_id(profile);
+                // Enabled selection is still name-based; the legacy slug(name) id is accepted too.
                 let enabled = enabled_set.contains(profile.name.as_str())
-                    || enabled_set.contains(id.as_str());
-                let file_path = file_paths.get(&profile.name).cloned();
+                    || enabled_set.contains(id.as_str())
+                    || enabled_set.contains(slugify_profile_id(&profile.name).as_str());
+                let file_path = file_paths.get(&glossary_path_key(profile)).cloned();
                 GlossaryProfileSummaryDto {
                     id,
                     name: profile.name.clone(),
@@ -1376,7 +1378,7 @@ fn resolve_default_glossary_dir(data_root: &Path) -> PathBuf {
 
 struct ReloadedGlossary {
     manager: GlossaryManager,
-    file_paths: HashMap<String, String>,
+    file_paths: GlossaryFilePaths,
 }
 
 fn reload_glossary_on_blocking(
@@ -1413,7 +1415,7 @@ fn normalize_optional_dir(raw: Option<&str>) -> Option<String> {
 fn load_glossary_manager(
     settings: &AppSettings,
     default_glossary_dir: &Path,
-) -> Result<(GlossaryManager, HashMap<String, String>), String> {
+) -> Result<(GlossaryManager, GlossaryFilePaths), String> {
     let repo = TomlGlossaryRepository::new();
     let mut normalized_glossary_settings = settings.glossary.clone();
     normalized_glossary_settings.glossary_dir =
@@ -1477,7 +1479,29 @@ fn load_glossary_manager(
     Ok((mgr, file_paths))
 }
 
-fn scan_glossary_file_paths(dir: &Path) -> HashMap<String, String> {
+/// Glossary file paths keyed by (name, `src_lang`, `tgt_lang`), matching profile uniqueness.
+type GlossaryFilePaths = HashMap<(String, String, String), String>;
+
+fn glossary_path_key(profile: &GlossaryProfile) -> (String, String, String) {
+    (
+        profile.name.clone(),
+        profile.src_lang.as_str().to_owned(),
+        profile.tgt_lang.as_str().to_owned(),
+    )
+}
+
+/// UI id of a profile: slug of the name plus the language pair, so same-name profiles of
+/// different pairs stay distinct.
+fn glossary_profile_id(profile: &GlossaryProfile) -> String {
+    format!(
+        "{}-{}-{}",
+        slugify_profile_id(&profile.name),
+        profile.src_lang.as_str(),
+        profile.tgt_lang.as_str()
+    )
+}
+
+fn scan_glossary_file_paths(dir: &Path) -> GlossaryFilePaths {
     let repo = TomlGlossaryRepository::new();
     let mut map = HashMap::new();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -1495,7 +1519,7 @@ fn scan_glossary_file_paths(dir: &Path) -> HashMap<String, String> {
             continue;
         }
         if let Ok(profile) = repo.load_file(&path) {
-            map.insert(profile.name, path.display().to_string());
+            map.insert(glossary_path_key(&profile), path.display().to_string());
         }
     }
     map
