@@ -8,8 +8,8 @@ use std::fs;
 
 use common::unique_temp_dir;
 use kotoha_core::domain::{
-    CoreError, GlossarySettings, LanguageCode, ProviderSecretKind, SecretRef, SecretStore,
-    TranslationProviderConfig,
+    CoreError, GlossarySettings, LanguageCode, ProviderSecretKind, Secret, SecretRef, SecretStore,
+    SecretWriter, TranslationProviderConfig,
 };
 use kotoha_core::infrastructure::InMemorySecretStore;
 use kotoha_setup::{
@@ -460,6 +460,93 @@ fn backups_never_contain_legacy_plaintext_secrets() {
             "a backup still contains the legacy endpoint URL"
         );
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn migrated_openai_key_is_bound_to_the_legacy_base_url_origin() {
+    let root = unique_temp_dir("kotoha_settings_legacy_origin");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let store = FileSettingsStore::in_dir(&root);
+    let mut doc = serde_json::to_value(AppSettings::default()).unwrap();
+
+    doc["translation_provider"] = serde_json::json!({
+        "type": "openai_compatible", "base_url": "https://API.example.com/v1",
+        "model": "m", "api_key": "sk-legacy-bound", "timeout_ms": 1000
+    });
+    fs::write(store.path(), doc.to_string()).unwrap();
+    let secrets = InMemorySecretStore::new();
+    store.load(&secrets).expect("legacy file must load");
+    assert!(secrets.is_configured(&SecretRef::openai_api_key()));
+    assert_eq!(
+        secrets
+            .resolve(&SecretRef::openai_api_key_origin())
+            .unwrap()
+            .expose(),
+        "https://api.example.com"
+    );
+
+    // An unparseable base URL records no origin, so the key is never usable (fail closed).
+    doc["translation_provider"] = serde_json::json!({
+        "type": "openai_compatible", "base_url": "https://a.example@b.example/v1",
+        "model": "m", "api_key": "sk-legacy-unbound", "timeout_ms": 1000
+    });
+    fs::write(store.path(), doc.to_string()).unwrap();
+    store.load(&secrets).expect("legacy file must load");
+    assert!(!secrets.is_configured(&SecretRef::openai_api_key_origin()));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Secret writer whose writes always fail (e.g. an OS keychain that rejects the write).
+#[derive(Debug, Default)]
+struct FailingWriter;
+
+impl SecretStore for FailingWriter {
+    fn resolve(&self, secret_ref: &SecretRef) -> Result<Secret, CoreError> {
+        Err(CoreError::SecretMissing(secret_ref.to_string()))
+    }
+}
+
+impl SecretWriter for FailingWriter {
+    fn set(&self, _: &SecretRef, _: Secret) -> Result<(), CoreError> {
+        Err(CoreError::SecretStore("write failed".to_owned()))
+    }
+
+    fn delete(&self, _: &SecretRef) -> Result<(), CoreError> {
+        Err(CoreError::SecretStore("delete failed".to_owned()))
+    }
+}
+
+#[test]
+fn failed_secret_migration_starts_with_defaults_and_asks_to_re_enter_keys() {
+    let root = unique_temp_dir("kotoha_settings_migration_fail");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let store = FileSettingsStore::in_dir(&root);
+    let mut doc = serde_json::to_value(AppSettings::default()).unwrap();
+    doc["translation_provider"] = serde_json::json!({
+        "type": "deep_l", "api_key": "PLAINTEXT-MIGRATION-FAIL",
+        "use_free_endpoint": true, "timeout_ms": 1000
+    });
+    fs::write(store.path(), doc.to_string()).unwrap();
+
+    let outcome = store.load_or_recover(&FailingWriter);
+    assert_eq!(outcome.settings, AppSettings::default());
+    assert!(!outcome.save_blocked);
+    let notice = outcome.notice.expect("a notice must ask to re-enter keys");
+    assert!(notice.contains("re-enter"));
+    assert!(!notice.contains("PLAINTEXT-MIGRATION-FAIL"));
+    let backups = backups_in(&root);
+    assert_eq!(backups.len(), 1);
+    assert!(
+        !fs::read_to_string(&backups[0])
+            .unwrap()
+            .contains("PLAINTEXT-MIGRATION-FAIL"),
+        "the backup must not contain the legacy key"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

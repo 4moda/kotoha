@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod commands;
+pub mod secrets;
 pub mod state;
 pub mod tray;
 

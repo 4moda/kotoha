@@ -71,8 +71,8 @@ pub trait Translator: Send + Sync {
 
 /// Port resolving a persisted [`SecretRef`] into a [`Secret`] value.
 ///
-/// Implementations: in-memory (tests), environment variables (CLI / E2E) and, as a follow-up,
-/// the OS keychain. Implementations must never include secret values in errors or `Debug`.
+/// Implementations: in-memory (tests), environment variables (CLI / E2E) and the OS keychain
+/// (desktop app, `app/src-tauri/src/secrets.rs`). Implementations must never include secret values in errors or `Debug`.
 pub trait SecretStore: Send + Sync + std::fmt::Debug {
     /// Resolves `secret_ref`, returning [`CoreError::SecretMissing`] if it is not set.
     fn resolve(&self, secret_ref: &SecretRef) -> Result<Secret, CoreError>;

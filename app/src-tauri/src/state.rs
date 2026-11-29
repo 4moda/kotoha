@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use kotoha_core::application::{GlossaryManager, TranslatorManager};
 use kotoha_core::domain::{
-    default_model_catalog, GlossaryProfile, GlossaryRepository, GlossarySettings, LanguageCode,
-    ModelProfile, ProviderSecretKind, Secret, SecretStore, SecretWriter, SubtitleEntry,
-    TranslationProviderConfig, Translator, TranslatorFactory,
+    default_model_catalog, url_origin, GlossaryProfile, GlossaryRepository, GlossarySettings,
+    LanguageCode, ModelProfile, ProviderSecretKind, Secret, SecretRef, SecretStore, SecretWriter,
+    SubtitleEntry, TranslationProviderConfig, Translator, TranslatorFactory,
 };
-use kotoha_core::infrastructure::{InMemorySecretStore, MockTranslator, TomlGlossaryRepository};
+use kotoha_core::infrastructure::{MockTranslator, TomlGlossaryRepository};
 use kotoha_protocol::resolve_endpoint;
 use kotoha_setup::{
     cleanup_stale_part_files, discover_mumble_plugin_dirs, plugin_filename, AppSettings,
@@ -24,6 +24,11 @@ use kotoha_translate_local::{CompositeTranslatorFactory, LocalNmtTranslatorFacto
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::spawn_blocking;
+
+use crate::secrets::{
+    openai_key_origin_mismatch, AppSecretStore, OriginBoundSecrets,
+    OPENAI_KEY_ORIGIN_MISMATCH_NOTICE,
+};
 
 /// Maximum number of recent subtitle entries kept in memory for initial UI hydration.
 pub const MAX_RECENT_SUBTITLES: usize = 64;
@@ -326,10 +331,13 @@ pub struct SecretStatusDto {
 }
 
 impl SecretStatusDto {
-    fn from_store(store: &dyn SecretStore) -> Self {
+    /// Flags for `store` while `config` is active. An OpenAI-compatible key stored for another
+    /// origin than the active `base_url` reads as not configured (it is never sent).
+    fn from_store(store: &dyn SecretStore, config: &TranslationProviderConfig) -> Self {
         let flag = |kind: ProviderSecretKind| store.is_configured(&kind.secret_ref());
         Self {
-            openai_api_key: flag(ProviderSecretKind::OpenAiApiKey),
+            openai_api_key: flag(ProviderSecretKind::OpenAiApiKey)
+                && !openai_key_origin_mismatch(store, config),
             deepl_api_key: flag(ProviderSecretKind::DeepLApiKey),
             google_cloud_api_key: flag(ProviderSecretKind::GoogleCloudApiKey),
             gas_endpoint_url: flag(ProviderSecretKind::GasEndpointUrl),
@@ -373,7 +381,9 @@ pub struct AppRuntimeStateDto {
     pub secrets: SecretStatusDto,
     /// Whether the configured provider is actually in use or a placeholder translator is active.
     pub translator_status: TranslatorStatusDto,
-    /// Notice shown when the settings file was unusable and defaults were loaded instead.
+    /// Notice shown when the settings file was unusable and defaults were loaded instead, when
+    /// secrets cannot be persisted (no OS keychain), or when the stored OpenAI-compatible key
+    /// belongs to another origin. Several notices are joined with a blank line.
     pub settings_notice: Option<String>,
     /// Current overlay display configuration.
     pub overlay_options: OverlayDisplayOptionsDto,
@@ -408,7 +418,7 @@ pub struct DetectedMumblePaths {
 pub struct AppState {
     settings: RwLock<AppSettings>,
     settings_store: FileSettingsStore,
-    secret_store: Arc<InMemorySecretStore>,
+    secret_store: Arc<AppSecretStore>,
     translator_manager: Arc<TranslatorManager>,
     translator_status: RwLock<TranslatorStatusDto>,
     settings_notice: Option<String>,
@@ -436,10 +446,22 @@ impl AppState {
     /// are used and [`AppRuntimeStateDto::settings_notice`] tells the UI. A provider that cannot
     /// be built is reported through [`AppRuntimeStateDto::translator_status`]; a placeholder
     /// translator keeps the pipeline alive, but the UI is told it is not the configured one.
+    ///
+    /// Provider secrets are stored in the OS keychain ([`AppSecretStore::open_os_keychain`]);
+    /// without a usable keychain they are kept in memory and the snapshot carries a notice.
     pub fn new(data_dir: impl Into<PathBuf>) -> Result<Self, String> {
+        Self::with_secret_store(data_dir, AppSecretStore::open_os_keychain())
+    }
+
+    /// Like [`Self::new`], but with an explicit secret store (tests inject a memory-only store
+    /// or a fake keychain backend so the real OS keychain is never touched).
+    pub fn with_secret_store(
+        data_dir: impl Into<PathBuf>,
+        secret_store: AppSecretStore,
+    ) -> Result<Self, String> {
         let data_root = data_dir.into();
         let settings_store = FileSettingsStore::in_dir(&data_root);
-        let secret_store = Arc::new(InMemorySecretStore::new());
+        let secret_store = Arc::new(secret_store);
         let loaded = settings_store.load_or_recover(secret_store.as_ref());
         let settings = loaded.settings;
 
@@ -450,7 +472,11 @@ impl AppState {
             eprintln!("removed {removed} stale model download file(s)");
         }
 
-        let factory = build_composite_factory(&models_root_dir, secret_store.clone());
+        let factory = build_composite_factory(
+            &models_root_dir,
+            secret_store.clone(),
+            &settings.translation_provider,
+        );
         let (translator, status): (Arc<dyn Translator>, TranslatorStatusDto) =
             match factory.create(&settings.translation_provider) {
                 Ok(translator) => (translator, TranslatorStatusDto::Ok),
@@ -490,7 +516,7 @@ impl AppState {
         settings_save_blocked: bool,
         translator_status: TranslatorStatusDto,
         settings_store: FileSettingsStore,
-        secret_store: Arc<InMemorySecretStore>,
+        secret_store: Arc<AppSecretStore>,
         translator_manager: Arc<TranslatorManager>,
         models_root_dir: PathBuf,
         default_glossary_dir: PathBuf,
@@ -556,13 +582,38 @@ impl AppState {
     }
 
     /// Builds a [`CompositeTranslatorFactory`] targeting `self.models_root_dir` that resolves
-    /// provider secrets from this state's secret store.
+    /// provider secrets from this state's secret store for `config` (the OpenAI-compatible key
+    /// only when its recorded origin matches `config`'s `base_url`).
     #[must_use]
-    pub fn translator_factory(&self) -> Arc<CompositeTranslatorFactory> {
+    pub fn translator_factory(
+        &self,
+        config: &TranslationProviderConfig,
+    ) -> Arc<CompositeTranslatorFactory> {
         Arc::new(build_composite_factory(
             &self.models_root_dir,
             self.secret_store.clone(),
+            config,
         ))
+    }
+
+    /// `true` when provider secrets are saved in the OS keychain and survive a restart.
+    #[must_use]
+    pub fn secrets_persistent(&self) -> bool {
+        self.secret_store.is_persistent()
+    }
+
+    /// All notices for the UI (settings recovery, secret persistence, key origin), joined.
+    fn combined_notice(&self, config: &TranslationProviderConfig) -> Option<String> {
+        let notices: Vec<&str> = [
+            self.settings_notice.as_deref(),
+            self.secret_store.persistence_notice(),
+            openai_key_origin_mismatch(self.secret_store.as_ref(), config)
+                .then_some(OPENAI_KEY_ORIGIN_MISMATCH_NOTICE),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!notices.is_empty()).then(|| notices.join("\n\n"))
     }
 
     /// Returns the full runtime snapshot serialized for the React UI (`get_app_state`).
@@ -580,9 +631,12 @@ impl AppState {
             src_lang: settings.src_lang.as_str().to_owned(),
             tgt_lang: settings.tgt_lang.as_str().to_owned(),
             provider: settings.translation_provider.clone(),
-            secrets: SecretStatusDto::from_store(self.secret_store.as_ref()),
+            secrets: SecretStatusDto::from_store(
+                self.secret_store.as_ref(),
+                &settings.translation_provider,
+            ),
             translator_status: self.translator_status.read().await.clone(),
-            settings_notice: self.settings_notice.clone(),
+            settings_notice: self.combined_notice(&settings.translation_provider),
             overlay_options,
             overlay_visible,
             glossary,
@@ -693,7 +747,7 @@ impl AppState {
         }
         next.translation_provider = effective_config.clone();
 
-        let factory = self.translator_factory();
+        let factory = self.translator_factory(&effective_config);
         let model_bin_path = match &effective_config {
             TranslationProviderConfig::LocalModel { model_id, .. } => {
                 Some(self.models_root_dir.join(model_id).join("model.bin"))
@@ -761,20 +815,31 @@ impl AppState {
     }
 
     /// Returns which provider secrets are stored (booleans only).
-    #[must_use]
-    pub fn secret_status(&self) -> SecretStatusDto {
-        SecretStatusDto::from_store(self.secret_store.as_ref())
+    pub async fn secret_status(&self) -> SecretStatusDto {
+        let config = self.settings.read().await.translation_provider.clone();
+        SecretStatusDto::from_store(self.secret_store.as_ref(), &config)
     }
 
     /// Stores a provider secret (write-only). `kind` must belong to the active provider; the
     /// value is never echoed back. Replacing the GAS endpoint also clears the GAS bearer token,
     /// and the active translator is rebuilt when the provider becomes usable.
+    ///
+    /// Values longer than [`ProviderSecretKind::max_len`] bytes are rejected. The
+    /// OpenAI-compatible key is stored together with the origin of the active `base_url`
+    /// (`translation.openai_compatible.api_key_origin`) and is only used for that origin.
     pub async fn set_provider_secret(
         &self,
         kind: ProviderSecretKind,
         value: String,
     ) -> Result<SecretStatusDto, String> {
-        let secret = Secret::new(value.trim());
+        let trimmed = value.trim();
+        if trimmed.len() > kind.max_len() {
+            return Err(format!(
+                "secret value is too long (at most {} bytes)",
+                kind.max_len()
+            ));
+        }
+        let secret = Secret::new(trimmed);
         if secret.is_blank() {
             return Err("secret value must not be empty (use clear to remove it)".to_owned());
         }
@@ -786,9 +851,22 @@ impl AppState {
             );
         }
 
+        // The key is bound to the origin it is entered for; without a reliable origin it could
+        // never be used, so it is rejected up front.
+        let key_origin = match (&kind, &config) {
+            (
+                ProviderSecretKind::OpenAiApiKey,
+                TranslationProviderConfig::OpenAiCompatible { base_url, .. },
+            ) => Some(url_origin(base_url).ok_or_else(|| {
+                "set a valid base URL before storing the API key (its origin cannot be determined)"
+                    .to_owned()
+            })?),
+            _ => None,
+        };
+
         let secret_ref = kind.secret_ref();
         let dependents = kind.dependent_refs_to_clear();
-        let mut backup: Vec<(kotoha_core::domain::SecretRef, Option<Secret>)> = Vec::new();
+        let mut backup: Vec<(SecretRef, Option<Secret>)> = Vec::new();
         for r in std::iter::once(&secret_ref).chain(dependents.iter()) {
             backup.push((
                 r.clone(),
@@ -802,21 +880,45 @@ impl AppState {
                 .delete(dep)
                 .map_err(|err| format!("failed to clear dependent secret: {err}"))?;
         }
-        self.secret_store
+        let stored = self
+            .secret_store
             .set(&secret_ref, secret)
-            .map_err(|err| format!("failed to store secret: {err}"))?;
+            .map_err(|err| format!("failed to store secret: {err}"))
+            .and_then(|()| {
+                key_origin.map_or(Ok(()), |origin| {
+                    self.secret_store
+                        .set(&SecretRef::openai_api_key_origin(), Secret::new(origin))
+                        .map_err(|err| format!("failed to store secret: {err}"))
+                })
+            });
 
-        if let Err(err) = self.rebuild_active_provider(&config).await {
+        let result = match stored {
+            Ok(()) => self.rebuild_active_provider(&config).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
             // Roll back so an invalid value never replaces a working one.
-            for (r, old) in backup {
-                let _ = old.map_or_else(
-                    || self.secret_store.delete(&r),
-                    |v| self.secret_store.set(&r, v),
-                );
-            }
+            self.restore_secrets(backup);
             return Err(err);
         }
-        Ok(self.secret_status())
+        Ok(self.secret_status().await)
+    }
+
+    /// Writes back the previous values of a failed secret update. Failures are logged with a
+    /// fixed message (never the value or the key name) and do not stop the remaining entries.
+    fn restore_secrets(&self, backup: Vec<(SecretRef, Option<Secret>)>) {
+        for (secret_ref, old) in backup {
+            let restored = old.map_or_else(
+                || self.secret_store.delete(&secret_ref),
+                |value| self.secret_store.set(&secret_ref, value),
+            );
+            if restored.is_err() {
+                eprintln!(
+                    "warning: failed to restore a previous provider secret after a failed update; \
+                     please re-enter it"
+                );
+            }
+        }
     }
 
     /// Deletes a provider secret (idempotent).
@@ -833,7 +935,7 @@ impl AppState {
                 .delete(&dep)
                 .map_err(|err| format!("failed to clear dependent secret: {err}"))?;
         }
-        Ok(self.secret_status())
+        Ok(self.secret_status().await)
     }
 
     async fn rebuild_active_provider(
@@ -848,7 +950,7 @@ impl AppState {
             return Ok(());
         }
         self.translator_manager
-            .switch_provider(config.clone(), self.translator_factory())
+            .switch_provider(config.clone(), self.translator_factory(config))
             .await
             .map_err(|err| format!("failed to switch translation provider: {err}"))?;
         *self.translator_status.write().await = TranslatorStatusDto::Ok;
@@ -1346,9 +1448,12 @@ pub fn resolve_app_data_dir() -> PathBuf {
 fn build_composite_factory(
     models_root_dir: &Path,
     secrets: Arc<dyn SecretStore>,
+    config: &TranslationProviderConfig,
 ) -> CompositeTranslatorFactory {
     let local_factory = LocalNmtTranslatorFactory::new(models_root_dir);
-    let http_factory = HttpTranslatorFactory::with_secret_store(secrets);
+    let http_factory = HttpTranslatorFactory::with_secret_store(Arc::new(OriginBoundSecrets::new(
+        secrets, config,
+    )));
     CompositeTranslatorFactory::new(local_factory, http_factory)
 }
 

@@ -23,6 +23,21 @@ pub const REDACTED: &str = "***";
 /// Maximum length of a [`SecretRef`] name.
 pub const MAX_SECRET_REF_LEN: usize = 64;
 
+/// Maximum length in UTF-8 bytes of an API key or bearer token accepted from the UI.
+///
+/// The Windows Credential Manager stores at most 2560 bytes per credential and the keychain
+/// adapter writes UTF-16, so 1280 UTF-8 bytes (never more than 1280 UTF-16 code units) is the
+/// largest value every supported OS keychain can hold. Real provider keys are far shorter
+/// (`DeepL` ~40, `OpenAI` ~170 characters); the cap only stops pathological input.
+pub const MAX_SECRET_KEY_LEN: usize = 1280;
+
+/// Maximum length in UTF-8 bytes of a GAS / webhook endpoint URL accepted from the UI.
+///
+/// A Google Apps Script deployment URL is about 100 characters; 1024 bytes leaves ample room
+/// for custom webhook endpoints while staying under [`MAX_SECRET_KEY_LEN`] and common URL
+/// length limits.
+pub const MAX_SECRET_URL_LEN: usize = 1024;
+
 /// A secret string (API key, bearer token, capability URL) that never prints or serializes.
 ///
 /// Zeroize-on-drop is intentionally not implemented: `unsafe_code` is forbidden workspace-wide
@@ -103,6 +118,14 @@ impl SecretRef {
     #[must_use]
     pub fn openai_api_key() -> Self {
         Self("translation.openai_compatible.api_key".to_owned())
+    }
+
+    /// `translation.openai_compatible.api_key_origin`: the `scheme://host[:port]` the
+    /// OpenAI-compatible API key was entered for. Not secret by itself; stored next to the key so the
+    /// key is only ever sent to that origin (see [`openai_key_origin_matches`]).
+    #[must_use]
+    pub fn openai_api_key_origin() -> Self {
+        Self("translation.openai_compatible.api_key_origin".to_owned())
     }
 
     /// `translation.deepl.api_key`.
@@ -229,13 +252,54 @@ impl ProviderSecretKind {
         )
     }
 
-    /// Secrets that must be cleared whenever this one is replaced: a bearer token must not
-    /// follow a changed GAS endpoint to a new host.
+    /// Secrets that must be cleared whenever this one is replaced or cleared: a bearer token
+    /// must not follow a changed GAS endpoint to a new host, and the origin binding of the
+    /// OpenAI-compatible key is rewritten together with the key.
     #[must_use]
     pub fn dependent_refs_to_clear(self) -> Vec<SecretRef> {
         match self {
             Self::GasEndpointUrl => vec![SecretRef::gas_bearer_token()],
+            Self::OpenAiApiKey => vec![SecretRef::openai_api_key_origin()],
             _ => Vec::new(),
         }
+    }
+
+    /// Maximum accepted value length in UTF-8 bytes ([`MAX_SECRET_URL_LEN`] for the GAS
+    /// endpoint URL, [`MAX_SECRET_KEY_LEN`] for keys and tokens).
+    #[must_use]
+    pub const fn max_len(self) -> usize {
+        match self {
+            Self::GasEndpointUrl => MAX_SECRET_URL_LEN,
+            Self::OpenAiApiKey
+            | Self::DeepLApiKey
+            | Self::GoogleCloudApiKey
+            | Self::GasBearerToken => MAX_SECRET_KEY_LEN,
+        }
+    }
+}
+
+/// Every store key the application may persist: all [`ProviderSecretKind`] keys plus the
+/// OpenAI-compatible key's origin binding.
+#[must_use]
+pub fn all_persisted_secret_refs() -> Vec<SecretRef> {
+    let mut refs: Vec<SecretRef> = ProviderSecretKind::ALL
+        .iter()
+        .map(|kind| kind.secret_ref())
+        .collect();
+    refs.push(SecretRef::openai_api_key_origin());
+    refs
+}
+
+/// Returns `true` if the OpenAI-compatible API key may be sent to `base_url`.
+///
+/// The origin recorded with the key (`stored_origin`) must equal [`url_origin`] of `base_url`.
+/// A missing record or an unparseable `base_url` never matches (fail closed).
+///
+/// [`url_origin`]: crate::domain::url_origin
+#[must_use]
+pub fn openai_key_origin_matches(stored_origin: Option<&Secret>, base_url: &str) -> bool {
+    match (stored_origin, crate::domain::entities::url_origin(base_url)) {
+        (Some(stored), Some(current)) => stored.expose() == current,
+        _ => false,
     }
 }
