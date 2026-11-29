@@ -59,11 +59,15 @@ function SubtitleLine({
   const translated = stage === 'translated' && entry.translated_text !== null;
   const speakerOnTarget = showSpeaker && !showSource;
 
-  // The target slot stacks an invisible copy of the source text under the visible text, so the
-  // space for the translation is reserved from the first interim result. When the translation
-  // arrives it fills that space instead of pushing already-shown lines around.
+  // While the translation is pending (source shown), the target slot reserves as many lines as
+  // the source has: an invisible copy of the source at the source font size shares the grid cell
+  // with the "…" placeholder. EN→JA translations usually fill about the same number of lines, so
+  // the arrival is typically movement-free. Once the translation arrives the reservation is
+  // dropped (no blank lines remain); a shorter translation settles once, a longer one grows.
+  // The overlay caps the reservation so the newest speaker line always stays inside the region.
   let target: ReactNode;
   let targetClass: string;
+  let reserve = false;
   if (translated) {
     target = entry.translated_text;
     targetClass = 'is-translated';
@@ -78,7 +82,9 @@ function SubtitleLine({
   } else if (showSource) {
     target = '…';
     targetClass = 'is-waiting';
+    reserve = true;
   } else {
+    // Source hidden: the source is shown in place until the translation replaces it.
     target = entry.src_text;
     targetClass = stage === 'interim' ? 'is-interim' : 'is-pending';
   }
@@ -99,12 +105,15 @@ function SubtitleLine({
         </p>
       )}
       <p className="subtitle-target" data-testid={`subtitle-target-${entry.utterance_id}`}>
-        {/* Rendered through CSS `content: attr()`, so it is neither read out nor matched as text. */}
-        <span
-          className="subtitle-slot-ghost"
-          aria-hidden="true"
-          data-ghost={speakerOnTarget ? `${entry.speaker_name}\u2003${entry.src_text}` : entry.src_text}
-        />
+        {reserve && (
+          // Rendered through CSS `content: attr()`, so it is neither read out nor matched as text.
+          <span
+            className="subtitle-slot-ghost"
+            aria-hidden="true"
+            data-ghost={entry.src_text}
+            data-testid={`subtitle-reserve-${entry.utterance_id}`}
+          />
+        )}
         <span
           className={`subtitle-slot-text ${targetClass}`}
           data-testid={`subtitle-text-${entry.utterance_id}`}
@@ -128,48 +137,74 @@ export function SubtitleOverlay({
   const fadeMs = Math.max(0, options.fade_out_seconds) * 1000;
   const fadeEnabled = autoFade && fadeMs > 0;
 
-  // `fadingFor` / `hiddenKeys` are tied to the `entries` array they were computed for, so any new
-  // speech (a new array) cancels the fade without a synchronous state reset.
+  // `fadingFor` is the `entries` array whose fade-out has started: any new speech (a new array)
+  // cancels it without a synchronous state reset. Once a fade-out has started it always
+  // completes, and faded subtitles stay hidden whatever the settings later say: only new speech
+  // is shown again. Settings changes before the fade-out apply relative to the last speech.
   const [fadingFor, setFadingFor] = useState<readonly SubtitleEntry[] | null>(null);
   const [hiddenKeys, setHiddenKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const lastSpeechRef = useRef<{ entries: readonly SubtitleEntry[]; at: number } | null>(null);
 
-  useEffect(() => {
-    if (!fadeEnabled || entries.length === 0) {
-      return;
-    }
-    const fadeTimer = window.setTimeout(() => setFadingFor(entries), fadeMs);
-    const hideTimer = window.setTimeout(() => {
-      setHiddenKeys(new Set(entries.map(entryDisplayKey)));
-    }, fadeMs + SUBTITLE_FADE_TRANSITION_MS);
-    return () => {
-      window.clearTimeout(fadeTimer);
-      window.clearTimeout(hideTimer);
-    };
-  }, [entries, fadeEnabled, fadeMs]);
-
-  const shownEntries = fadeEnabled
-    ? entries.filter((entry) => !hiddenKeys.has(entryDisplayKey(entry)))
-    : entries;
+  const shownEntries = entries.filter((entry) => !hiddenKeys.has(entryDisplayKey(entry)));
   // Every utterance takes at least one line, so `maxLines` utterances always fill the region;
   // the fixed-height region clips whatever does not fit (oldest lines, at the top).
   const visibleEntries = shownEntries.slice(-maxLines);
-  const isIdle = fadeEnabled && fadingFor === entries;
+  const isFading = fadingFor === entries;
   const unlocked = !options.locked;
+  const isEmpty = visibleEntries.length === 0;
+
+  useEffect(() => {
+    if (lastSpeechRef.current?.entries !== entries) {
+      lastSpeechRef.current = { entries, at: Date.now() };
+    }
+    if (isFading || !fadeEnabled || shownEntries.length === 0) {
+      return;
+    }
+    const remaining = lastSpeechRef.current.at + fadeMs - Date.now();
+    const timer = window.setTimeout(() => setFadingFor(entries), Math.max(0, remaining));
+    return () => window.clearTimeout(timer);
+  }, [entries, fadeEnabled, fadeMs, isFading, shownEntries.length]);
+
+  useEffect(() => {
+    if (!isFading) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setHiddenKeys(new Set(entries.map(entryDisplayKey)));
+    }, SUBTITLE_FADE_TRANSITION_MS);
+    return () => window.clearTimeout(timer);
+  }, [entries, isFading]);
 
   const regionRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
 
-  // Fade the top edge only while older lines are actually being pushed out.
+  // Measured layout fix-ups (no React state, so no extra renders):
+  // - cap each pending reservation so source + reservation fit in the region;
+  // - if the newest utterance alone is taller than the region, align its top with the region
+  //   top (its speaker and first line stay visible; the overflow goes below instead);
+  // - fade the top edge only while older lines are actually being pushed out.
   useLayoutEffect(() => {
     const region = regionRef.current;
     const list = listRef.current;
-    if (!region) return;
+    if (!region || !list) return;
     const update = () => {
-      const overflowing = list !== null && list.scrollHeight > region.clientHeight + 1;
-      region.classList.toggle('is-overflowing', overflowing);
+      const regionHeight = region.clientHeight;
+      const linePx = parseFloat(getComputedStyle(region).lineHeight) || 1;
+      for (const ghost of list.querySelectorAll<HTMLElement>('.subtitle-slot-ghost')) {
+        const source = ghost.closest('li')?.querySelector<HTMLElement>('.subtitle-source');
+        const free = regionHeight - (source?.offsetHeight ?? 0);
+        const lines = Math.max(1, Math.floor((free + 0.5) / linePx));
+        const cap = `${lines * linePx}px`;
+        if (ghost.style.maxHeight !== cap) ghost.style.maxHeight = cap;
+      }
+      const newest = list.lastElementChild as HTMLElement | null;
+      const excess = newest ? newest.offsetHeight - regionHeight : 0;
+      const margin = excess > 0.5 ? `${-excess}px` : '';
+      if (list.style.marginBottom !== margin) list.style.marginBottom = margin;
+      region.classList.toggle('is-overflowing', list.offsetHeight > regionHeight + 1);
     };
     update();
-    if (typeof ResizeObserver === 'undefined' || !list) return;
+    if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(update);
     observer.observe(region);
     observer.observe(list);
@@ -199,7 +234,8 @@ export function SubtitleOverlay({
         'subtitle-overlay',
         options.locked ? 'is-locked' : 'is-unlocked',
         frameless ? 'is-frameless' : '',
-        isIdle ? 'is-idle' : '',
+        isFading ? 'is-idle' : '',
+        isEmpty ? 'is-empty' : '',
       ]
         .filter(Boolean)
         .join(' ')}

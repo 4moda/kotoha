@@ -273,13 +273,25 @@ body {
   border: 1px solid rgba(255, 255, 255, calc(0.14 * var(--overlay-opacity)));
   padding: 10px 16px;
   box-shadow: 0 18px 42px rgba(0, 0, 0, calc(0.55 * var(--overlay-opacity)));
-  transition:
-    border-color 0.15s ease,
-    opacity 0.8s ease;
+  transition: border-color 0.15s ease;
 }
 
+/* Only the fade-out is animated; new speech after a fade appears at once. */
 .subtitle-overlay.is-idle {
   opacity: 0;
+  transition: opacity 0.8s ease;
+}
+
+/* Nothing to show over the game: no background box (the dashed frame stays while unlocked). */
+.subtitle-overlay.is-frameless.is-empty {
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.subtitle-overlay.is-frameless.is-empty.is-locked {
+  border-color: transparent;
 }
 
 .subtitle-overlay.is-unlocked {
@@ -290,10 +302,12 @@ body {
   cursor: move;
 }
 
+/* Sits above the box (in the window's top padding), so it never covers a subtitle line. */
 .overlay-unlock-hint {
   position: absolute;
-  top: 4px;
+  bottom: calc(100% + 4px);
   right: 10px;
+  white-space: nowrap;
   font-size: 0.72rem;
   color: var(--accent-primary);
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
@@ -344,19 +358,6 @@ body {
   flex-shrink: 0;
 }
 
-.subtitle-line {
-  animation: subtitle-enter 0.18s ease-out;
-}
-
-@keyframes subtitle-enter {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
 .subtitle-line p {
   margin: 0;
   overflow-wrap: anywhere;
@@ -390,8 +391,11 @@ body {
   min-width: 0;
 }
 
+/* Reservation for the pending translation: the source again, at the source size (capped in JS). */
 .subtitle-slot-ghost {
   visibility: hidden;
+  overflow: hidden;
+  font-size: 0.8em;
 }
 
 .subtitle-slot-ghost::before {
@@ -677,10 +681,15 @@ body.overlay-window-root {
   overflow: hidden;
 }
 
+/*
+ * Window chrome around the subtitle region: 28px top (room for the unlock hint) + 12px bottom
+ * padding, plus the box's 2 x 10px padding and 2 x 1px border = 62px. Keep in sync with
+ * `OVERLAY_WINDOW_CHROME_PX` in app/src-tauri/src/state.rs, which sizes the window.
+ */
 .pure-overlay-shell {
   width: 100%;
   min-height: 100vh;
-  padding: 12px;
+  padding: 28px 12px 12px;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;

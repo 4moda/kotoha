@@ -98,15 +98,28 @@ describe('SubtitleOverlay', () => {
     expect(screen.getByTestId('subtitle-text-101')).toHaveClass('is-translated');
   });
 
-  it('reserves the translation slot with an invisible copy of the source from the first interim', () => {
-    render(<SubtitleOverlay entries={[sampleEntries[2]!]} options={baseOptions} />);
+  it('reserves the translation slot while pending and drops the reservation once translated', () => {
+    const interim = sampleEntries[2]!;
+    const { rerender } = render(<SubtitleOverlay entries={[interim]} options={baseOptions} />);
 
-    const target = screen.getByTestId('subtitle-target-103');
-    const ghost = target.querySelector('.subtitle-slot-ghost');
-    expect(ghost).not.toBeNull();
+    const ghost = screen.getByTestId('subtitle-reserve-103');
     expect(ghost).toHaveAttribute('aria-hidden', 'true');
     expect(ghost).toHaveAttribute('data-ghost', 'Hold on, reloading my...');
     expect(ghost).toBeEmptyDOMElement();
+
+    rerender(
+      <SubtitleOverlay
+        entries={[{ ...interim, stage: 'translated', translated_text: 'ちょっと待って、リロード中…' }]}
+        options={baseOptions}
+      />,
+    );
+    expect(screen.queryByTestId('subtitle-reserve-103')).not.toBeInTheDocument();
+
+    // Without the source line there is nothing to reserve: the source is shown in place.
+    rerender(
+      <SubtitleOverlay entries={[interim]} options={{ ...baseOptions, show_source_text: false }} />,
+    );
+    expect(screen.queryByTestId('subtitle-reserve-103')).not.toBeInTheDocument();
   });
 
   it('replaces the source in place when show_source_text is false', () => {
@@ -252,6 +265,90 @@ describe('SubtitleOverlay', () => {
     expect(overlay).not.toHaveClass('is-idle');
     expect(screen.queryByTestId('subtitle-entry-101')).not.toBeInTheDocument();
     expect(screen.getByTestId('subtitle-entry-103')).toBeInTheDocument();
+  });
+
+  it('keeps faded subtitles hidden when fade_out_seconds changes afterwards', () => {
+    vi.useFakeTimers();
+    const first = [sampleEntries[0]!];
+    const { rerender } = render(
+      <SubtitleOverlay entries={first} options={baseOptions} frameless={true} />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(8_000);
+    });
+    act(() => {
+      vi.advanceTimersByTime(SUBTITLE_FADE_TRANSITION_MS);
+    });
+    expect(screen.queryByTestId('subtitle-entry-101')).not.toBeInTheDocument();
+
+    // Disabling the fade does not bring the old subtitles back.
+    rerender(
+      <SubtitleOverlay
+        entries={first}
+        options={{ ...baseOptions, fade_out_seconds: 0 }}
+        frameless={true}
+      />,
+    );
+    expect(screen.queryByTestId('subtitle-entry-101')).not.toBeInTheDocument();
+    expect(screen.getByTestId('subtitle-overlay')).toHaveClass('is-empty');
+  });
+
+  it('completes a started fade-out even if the duration is raised meanwhile', () => {
+    vi.useFakeTimers();
+    const first = [sampleEntries[0]!];
+    const { rerender } = render(
+      <SubtitleOverlay entries={first} options={baseOptions} frameless={true} />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(8_000);
+    });
+    expect(screen.getByTestId('subtitle-overlay')).toHaveClass('is-idle');
+
+    rerender(
+      <SubtitleOverlay
+        entries={first}
+        options={{ ...baseOptions, fade_out_seconds: 60 }}
+        frameless={true}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(SUBTITLE_FADE_TRANSITION_MS);
+    });
+    expect(screen.queryByTestId('subtitle-entry-101')).not.toBeInTheDocument();
+  });
+
+  it('applies a changed duration relative to the last speech before the fade starts', () => {
+    vi.useFakeTimers();
+    const first = [sampleEntries[0]!];
+    const { rerender } = render(
+      <SubtitleOverlay entries={first} options={baseOptions} frameless={true} />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    // Raised to 20s: fades 20s after the speech, not 20s after the change.
+    rerender(
+      <SubtitleOverlay
+        entries={first}
+        options={{ ...baseOptions, fade_out_seconds: 20 }}
+        frameless={true}
+      />,
+    );
+    act(() => {
+      vi.advanceTimersByTime(14_900);
+    });
+    expect(screen.getByTestId('subtitle-overlay')).not.toHaveClass('is-idle');
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(screen.getByTestId('subtitle-overlay')).toHaveClass('is-idle');
+  });
+
+  it('marks an overlay without visible subtitles as empty (no background box)', () => {
+    const { rerender } = render(<SubtitleOverlay entries={[]} options={baseOptions} frameless={true} />);
+    expect(screen.getByTestId('subtitle-overlay')).toHaveClass('is-empty');
+    rerender(<SubtitleOverlay entries={sampleEntries} options={baseOptions} frameless={true} />);
+    expect(screen.getByTestId('subtitle-overlay')).not.toHaveClass('is-empty');
   });
 
   it('never fades when fade_out_seconds is 0, nor in the settings preview by default', () => {

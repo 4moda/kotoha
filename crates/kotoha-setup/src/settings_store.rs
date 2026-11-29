@@ -175,16 +175,10 @@ impl OverlayStyleSettings {
             return invalid("overlay.opacity must be finite and within 0.0..=1.0");
         }
         if !(10..=72).contains(&self.font_size_px) {
-            return Err(SetupError::InvalidConfig(format!(
-                "overlay.font_size_px must be within 10..=72, got {}",
-                self.font_size_px
-            )));
+            return invalid("overlay.font_size_px must be within 10..=72");
         }
         if !(1..=20).contains(&self.max_lines) {
-            return Err(SetupError::InvalidConfig(format!(
-                "overlay.max_lines must be within 1..=20, got {}",
-                self.max_lines
-            )));
+            return invalid("overlay.max_lines must be within 1..=20");
         }
         if !OVERLAY_FONT_WEIGHT_RANGE.contains(&self.font_weight)
             || !self.font_weight.is_multiple_of(100)
@@ -201,10 +195,7 @@ impl OverlayStyleSettings {
             return invalid("overlay.fade_out_seconds must be within 0..=300");
         }
         if self.width == 0 || self.height == 0 {
-            return Err(SetupError::InvalidConfig(format!(
-                "overlay dimensions must be non-zero, got {}x{}",
-                self.width, self.height
-            )));
+            return invalid("overlay dimensions must be non-zero");
         }
         Ok(())
     }

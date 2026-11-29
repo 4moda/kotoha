@@ -15,7 +15,7 @@
         "title": "Kotoha Overlay",
         "url": "index.html?window=overlay",
         "width": 760,
-        "height": 220,
+        "height": 174,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,

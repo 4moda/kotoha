@@ -916,3 +916,29 @@ async fn overlay_typography_updates_persist_and_out_of_range_values_are_rejected
 
     let _ = fs::remove_dir_all(&data_dir);
 }
+
+#[tokio::test]
+async fn overlay_window_height_fits_the_fixed_subtitle_region() {
+    use kotoha_app_lib::state::{overlay_window_height, OVERLAY_WINDOW_CHROME_PX};
+
+    let data_dir = unique_temp_dir("kotoha_tauri_overlay_window_height");
+    let state = new_state(&data_dir).expect("AppState::new");
+    let mut options = state.snapshot().await.overlay_options;
+
+    // Defaults: 4 lines x 20px x 1.4 = 112px region (no float-noise pixel), matching the
+    // initial window height in tauri.conf.json.
+    assert!((overlay_window_height(&options) - (112.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+    assert!((overlay_window_height(&options) - 174.0).abs() < 1e-9);
+
+    // Large settings that overflowed the old fixed 220px window now grow it.
+    options.font_size_px = 48;
+    assert!((overlay_window_height(&options) - (269.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+    options.font_size_px = 20;
+    options.max_lines = 10;
+    assert!((overlay_window_height(&options) - (280.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+    options.max_lines = 1;
+    options.line_height = 1.35;
+    assert!((overlay_window_height(&options) - (27.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+
+    let _ = fs::remove_dir_all(&data_dir);
+}

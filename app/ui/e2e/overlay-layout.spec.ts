@@ -127,10 +127,124 @@ test('overlay height stays within the configured line count for any number or le
     expect(await renderedLineCount(page)).toBeLessThanOrEqual(3);
   }
 
-  // The newest translation ends at the bottom of the region (bottom-up stacking).
-  const regionBox = await page.getByTestId('subtitle-region').boundingBox();
-  const newest = await page.getByTestId('subtitle-text-109').boundingBox();
-  expect(newest!.y + newest!.height).toBeLessThanOrEqual(regionBox!.y + regionBox!.height + 0.5);
+  // Even when the newest utterance alone is taller than the region, its speaker line stays
+  // visible (it is aligned to the region top; the overflow is clipped below instead).
+  const regionBox = (await page.getByTestId('subtitle-region').boundingBox())!;
+  const speaker = (await page.getByTestId('speaker-name-109').boundingBox())!;
+  expect(speaker.y).toBeGreaterThanOrEqual(regionBox.y - 0.5);
+  expect(speaker.y + speaker.height).toBeLessThanOrEqual(regionBox.y + regionBox.height + 0.5);
+});
+
+/** Vertical position of the given elements, by test id. */
+function tops(page: Page, testIds: string[]) {
+  return page.evaluate(
+    (ids) =>
+      ids.map((id) => document.querySelector(`[data-testid="${id}"]`)!.getBoundingClientRect().y),
+    testIds,
+  );
+}
+
+test('a translation longer than the reserved space grows the newest utterance and pushes earlier lines up by exactly that growth', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.getByTestId('mode-settings-btn').click();
+  // Short source ("One enemy is rotating through upper tunnel.", one line) with a long
+  // translation, as in JA->EN: the reservation (one line) cannot hold it.
+  await page.getByTestId('provider-tab-mock').click();
+  await page.getByLabel('Output Prefix').fill('長い訳文のテストです。'.repeat(9));
+  await page.getByTestId('mode-overlay-btn').click();
+
+  await page.getByTestId('simulate-utterance-btn').click();
+  await waitForStage(page, 104, 'final_pending_translation');
+  const earlier = ['subtitle-source-102', 'subtitle-source-103'];
+  const before = await tops(page, earlier);
+  const targetBefore = (await page.getByTestId('subtitle-target-104').boundingBox())!.height;
+
+  await waitForStage(page, 104, 'translated');
+  const after = await tops(page, earlier);
+  const targetAfter = (await page.getByTestId('subtitle-target-104').boundingBox())!.height;
+  const growth = targetAfter - targetBefore;
+
+  const { linePx } = await overlayMetrics(page);
+  expect(growth).toBeGreaterThanOrEqual(linePx - 0.5);
+  for (const [index, y] of after.entries()) {
+    expect(before[index]! - y).toBeCloseTo(growth, 0);
+  }
+  // The newest speaker line is still fully inside the region.
+  const regionBox = (await page.getByTestId('subtitle-region').boundingBox())!;
+  const speaker = (await page.getByTestId('speaker-name-104').boundingBox())!;
+  expect(speaker.y).toBeGreaterThanOrEqual(regionBox.y - 0.5);
+});
+
+test('a shorter translation leaves no blank reserved lines', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await openOverlayPreview(page);
+  for (let i = 0; i < 2; i += 1) {
+    const id = 104 + i;
+    await page.getByTestId('simulate-utterance-btn').click();
+    await waitForStage(page, id, 'translated');
+    // Translated: the reservation is gone and the slot is exactly the translation's height.
+    await expect(page.getByTestId(`subtitle-reserve-${id}`)).toHaveCount(0);
+    const slot = (await page.getByTestId(`subtitle-target-${id}`).boundingBox())!;
+    const text = (await page.getByTestId(`subtitle-text-${id}`).boundingBox())!;
+    expect(slot.height).toBeCloseTo(text.height, 0);
+  }
+});
+
+test('the subtitle region keeps its full height with no or few lines', async ({ page }) => {
+  // Empty overlay window: the region is still max_lines tall, but no background box is drawn.
+  await page.goto('/?window=overlay');
+  const empty = await overlayMetrics(page);
+  expect(empty.regionHeight).toBeCloseTo(empty.linePx * empty.maxLines, 0);
+  const emptyBox = await page.evaluate(() => {
+    const overlay = document.querySelector('[data-testid=subtitle-overlay]') as HTMLElement;
+    const style = getComputedStyle(overlay);
+    return { background: style.backgroundColor, shadow: style.boxShadow, border: style.borderTopColor };
+  });
+  expect(emptyBox.background).toBe('rgba(0, 0, 0, 0)');
+  expect(emptyBox.shadow).toBe('none');
+  expect(emptyBox.border).toBe('rgba(0, 0, 0, 0)');
+
+  // A few one-line utterances in a 10-line region: still 10 lines tall.
+  await page.goto('/');
+  await page.getByTestId('mode-settings-btn').click();
+  await page.locator('#show-source-text-checkbox').uncheck();
+  await page.getByTestId('overlay-max-lines').fill('10');
+  await page.getByTestId('mode-overlay-btn').click();
+  const few = await overlayMetrics(page);
+  const listHeight = (await page.getByTestId('subtitle-list').boundingBox())!.height;
+  expect(listHeight).toBeLessThan(few.linePx * 5);
+  expect(few.regionHeight).toBeCloseTo(few.linePx * 10, 0);
+});
+
+test('the overlay window chrome matches the height Rust sizes the window to', async ({ page }) => {
+  await page.goto('/?window=overlay');
+  const chrome = await page.evaluate(() => {
+    const shell = document.querySelector('[data-testid=pure-overlay-window]') as HTMLElement;
+    const overlay = document.querySelector('[data-testid=subtitle-overlay]') as HTMLElement;
+    const region = document.querySelector('[data-testid=subtitle-region]') as HTMLElement;
+    const shellStyle = getComputedStyle(shell);
+    return (
+      parseFloat(shellStyle.paddingTop) +
+      parseFloat(shellStyle.paddingBottom) +
+      overlay.getBoundingClientRect().height -
+      region.getBoundingClientRect().height
+    );
+  });
+  // OVERLAY_WINDOW_CHROME_PX in app/src-tauri/src/state.rs
+  expect(chrome).toBeCloseTo(62, 1);
+});
+
+test('the unlock hint does not cover any subtitle line', async ({ page }) => {
+  await page.goto('/');
+  await page.getByTestId('mode-settings-btn').click();
+  await page.locator('#lock-overlay-checkbox').uncheck();
+  await page.getByTestId('mode-overlay-btn').click();
+  const hint = (await page.getByTestId('overlay-unlock-hint').boundingBox())!;
+  const region = (await page.getByTestId('subtitle-region').boundingBox())!;
+  expect(hint.y + hint.height).toBeLessThanOrEqual(region.y);
 });
 
 test('subtitle region is announced politely and the overlay has no buttons', async ({ page }) => {

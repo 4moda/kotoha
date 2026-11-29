@@ -195,6 +195,24 @@ impl From<&OverlayStyleSettings> for OverlayDisplayOptionsDto {
     }
 }
 
+/// Logical pixels the overlay window needs around the subtitle region.
+///
+/// 28px top padding (room for the unlock hint) + 12px bottom padding + the box's 2 x 10px padding
+/// and 2 x 1px border. Keep in sync with `.pure-overlay-shell` / `.subtitle-overlay` in
+/// `app/ui/src/styles.css`.
+pub const OVERLAY_WINDOW_CHROME_PX: f64 = 62.0;
+
+/// Logical height of the overlay window for `options`: the fixed subtitle region
+/// (`max_lines` lines of `font_size_px * line_height`) plus [`OVERLAY_WINDOW_CHROME_PX`].
+#[must_use]
+pub fn overlay_window_height(options: &OverlayDisplayOptionsDto) -> f64 {
+    let line_px = f64::from(options.font_size_px) * f64::from(options.line_height);
+    // `line_height` is an f32 (1.4 -> 1.39999998); round to 1/1000 px before ceil so float noise
+    // never adds a pixel.
+    let region = (f64::from(options.max_lines) * line_px * 1000.0).round() / 1000.0;
+    region.ceil() + OVERLAY_WINDOW_CHROME_PX
+}
+
 /// Partial overlay style patch exported to TypeScript as `OverlayStyleUpdateInput`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
 #[ts(optional_fields)]

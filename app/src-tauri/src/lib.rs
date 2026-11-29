@@ -65,12 +65,14 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state = handle.state::<Arc<AppState>>().inner().clone();
-            let initial_locked = tauri::async_runtime::block_on(async {
-                state.snapshot().await.overlay_options.locked
-            });
+            let initial_overlay =
+                tauri::async_runtime::block_on(async { state.snapshot().await.overlay_options });
 
             if let Some(overlay_window) = app.get_webview_window("overlay") {
-                let _ = overlay_window.set_ignore_cursor_events(initial_locked);
+                let _ = overlay_window.set_ignore_cursor_events(initial_overlay.locked);
+            }
+            if commands::apply_overlay_window_height(&handle, &initial_overlay).is_err() {
+                eprintln!("warning: failed to size the overlay window at startup");
             }
 
             if let Err(err) = setup_tray(&handle) {
