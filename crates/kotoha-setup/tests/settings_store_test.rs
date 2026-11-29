@@ -610,7 +610,7 @@ fn legacy_file_is_kept_when_the_secret_store_does_not_persist() {
         outcome.settings.translation_provider,
         TranslationProviderConfig::DeepL { .. }
     ));
-    assert!(outcome.save_blocked);
+    assert!(!outcome.save_blocked, "saving stays possible");
     let notice = outcome.notice.expect("retention notice");
     assert!(!notice.contains("PLAINTEXT-VOLATILE"));
     assert!(
@@ -619,12 +619,53 @@ fn legacy_file_is_kept_when_the_secret_store_does_not_persist() {
     );
     assert!(backups_in(&root).is_empty());
 
-    // `load` follows the same rule.
-    store.load(&VolatileWriter::default()).unwrap();
+    // A save of the same provider writes the legacy field back verbatim.
+    let mut changed = outcome.settings.clone();
+    changed.hotwords_score = 2.0;
+    changed.translation_provider = TranslationProviderConfig::DeepL {
+        use_free_endpoint: false,
+        timeout_ms: 2000,
+    };
+    store
+        .save(&changed)
+        .expect("same provider type can be saved");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
     assert!(
-        file_is_unchanged(store.path(), &original),
-        "the settings file must be left unchanged"
+        saved["translation_provider"]["api_key"] == serde_json::json!("PLAINTEXT-VOLATILE"),
+        "the legacy field must be kept verbatim"
     );
+    assert!(
+        (saved["hotwords_score"].as_f64().unwrap() - 2.0).abs() < f64::EPSILON,
+        "other settings must be saved"
+    );
+    assert!(backups_in(&root).is_empty());
+
+    // Another provider type would orphan the field: refused before writing.
+    let after_save = fs::read(store.path()).unwrap();
+    let mut other = changed.clone();
+    other.translation_provider = TranslationProviderConfig::GasWebhook { timeout_ms: 1000 };
+    assert!(store.ensure_preserves_legacy_secrets(&other).is_err());
+    let err = store
+        .save(&other)
+        .expect_err("another provider type is refused");
+    assert!(err.to_string().contains("older version of Kotoha"));
+    assert!(
+        file_is_unchanged(store.path(), &after_save),
+        "a refused save must not touch the file"
+    );
+    assert!(store.retains_legacy_secret(ProviderSecretKind::DeepLApiKey));
+    assert!(!store.retains_legacy_secret(ProviderSecretKind::GasBearerToken));
+
+    // Reloading with a persistent store migrates and lifts the restriction.
+    let durable = InMemorySecretStore::new();
+    let outcome = store.load_or_recover(&durable);
+    assert!(!outcome.save_blocked);
+    assert!(durable.is_configured(&SecretRef::deepl_api_key()));
+    assert!(!fs::read_to_string(store.path())
+        .unwrap()
+        .contains("PLAINTEXT-VOLATILE"));
+    store.save(&other).expect("no restriction after migration");
 
     let _ = fs::remove_dir_all(&root);
 }

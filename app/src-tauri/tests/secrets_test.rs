@@ -21,6 +21,7 @@ use kotoha_core::domain::{
     CoreError, ProviderSecretKind, Secret, SecretRef, SecretStore, SecretWriter,
     TranslationProviderConfig, MAX_SECRET_KEY_LEN, MAX_SECRET_URL_LEN,
 };
+use kotoha_setup::LEGACY_SECRETS_LOCKED_MESSAGE;
 use support::{store_on, FakeKeychain};
 
 const OPENAI_KEY: &str = "sk-keychain-test-never-leak";
@@ -542,6 +543,13 @@ fn file_count(dir: &std::path::Path) -> usize {
         .count()
 }
 
+/// The raw JSON value of `translation_provider.<name>` in the settings file (compared, never
+/// printed).
+fn provider_field(path: &std::path::Path, name: &str) -> Option<serde_json::Value> {
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    doc.get("translation_provider")?.get(name).cloned()
+}
+
 #[tokio::test]
 async fn legacy_keys_stay_in_the_file_when_the_keychain_is_unavailable() {
     let data_dir = unique_temp_dir("kotoha_secret_legacy_no_keychain");
@@ -576,19 +584,62 @@ async fn legacy_keys_stay_in_the_file_when_the_keychain_is_unavailable() {
         "the notice must not contain the key"
     );
 
-    // A later save must not drop the plaintext either.
-    let err = state
+    // Saving other settings works and keeps the legacy field exactly as it was.
+    let legacy_field = provider_field(&settings_path, "api_key");
+    state
+        .complete_first_run_wizard()
+        .await
+        .expect("other settings can still be saved");
+    state
         .switch_translation_provider(openai_config("https://api.openai.com/v2"), None, None)
         .await
-        .expect_err("saving is blocked while the file holds the only copy");
-    assert!(err.contains("cannot be saved"));
+        .expect("a change of the same provider and origin can be saved");
     assert!(
-        !err.contains(OPENAI_KEY),
-        "the error must not contain the key"
+        provider_field(&settings_path, "api_key") == legacy_field,
+        "a save must keep the legacy key field verbatim"
+    );
+    assert_eq!(file_count(&data_dir), 1, "no backup or copy may be written");
+    let saved = fs::read(&settings_path).unwrap();
+
+    // Changes the kept key would not survive are refused without any side effect.
+    let other_origin = state
+        .switch_translation_provider(openai_config("https://evil.example/v1"), None, None)
+        .await
+        .expect_err("another origin is refused");
+    let other_type = state
+        .switch_translation_provider(
+            TranslationProviderConfig::DeepL {
+                use_free_endpoint: true,
+                timeout_ms: 5_000,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect_err("another provider type is refused");
+    let set_key = state
+        .set_provider_secret(ProviderSecretKind::OpenAiApiKey, "sk-other".to_owned())
+        .await
+        .expect_err("replacing the kept key is refused");
+    let clear_key = state
+        .clear_provider_secret(ProviderSecretKind::OpenAiApiKey)
+        .await
+        .expect_err("clearing the kept key is refused");
+    for err in [other_origin, other_type, set_key, clear_key] {
+        assert_eq!(err, LEGACY_SECRETS_LOCKED_MESSAGE);
+    }
+    let snap = state.snapshot().await;
+    assert!(
+        snap.secrets.openai_api_key,
+        "the kept key must still be usable"
     );
     assert!(
-        file_is_unchanged(&settings_path, &original),
-        "the settings file must be left unchanged"
+        snap.provider == openai_config("https://api.openai.com/v2"),
+        "a refused change must not alter the active provider"
+    );
+    assert!(
+        file_is_unchanged(&settings_path, &saved),
+        "a refused change must not touch the settings file"
     );
     drop(state);
 
@@ -604,6 +655,18 @@ async fn legacy_keys_stay_in_the_file_when_the_keychain_is_unavailable() {
         !any_file_contains(&data_dir, OPENAI_KEY),
         "the rewritten settings file must not contain the legacy key"
     );
+    // Saving is no longer restricted.
+    state
+        .switch_translation_provider(
+            TranslationProviderConfig::DeepL {
+                use_free_endpoint: true,
+                timeout_ms: 5_000,
+            },
+            None,
+            None,
+        )
+        .await
+        .expect("saving works once the key is in the keychain");
 
     let _ = fs::remove_dir_all(&data_dir);
 }
@@ -651,36 +714,99 @@ async fn over_long_legacy_values_are_not_migrated_and_stay_in_the_file() {
 }
 
 #[tokio::test]
-async fn failed_origin_write_during_migration_deletes_the_migrated_key() {
-    let data_dir = unique_temp_dir("kotoha_secret_migration_origin_fail");
-    write_settings(
-        &data_dir,
-        &serde_json::json!({
-            "type": "openai_compatible", "base_url": "https://api.openai.com/v1",
-            "model": "gpt-4o-mini", "api_key": OPENAI_KEY, "timeout_ms": 5000
-        }),
-    );
-    let fake = FakeKeychain::new();
-    // A stale origin record from earlier, and the origin entry cannot be written.
-    fake.insert_raw(ORIGIN_REF, "https://api.openai.com");
-    fake.fail_writes_to_after(ORIGIN_REF, 0);
+async fn failed_origin_write_during_migration_never_pairs_the_key_with_a_stale_origin() {
+    // 0: the old origin record cannot even be deleted; 1: it is deleted, writing the new one
+    // fails.
+    for origin_writes in [0, 1] {
+        let data_dir = unique_temp_dir("kotoha_secret_migration_origin_fail");
+        write_settings(
+            &data_dir,
+            &serde_json::json!({
+                "type": "openai_compatible", "base_url": "https://new.example/v1",
+                "model": "gpt-4o-mini", "api_key": OPENAI_KEY, "timeout_ms": 5000
+            }),
+        );
+        let fake = FakeKeychain::new();
+        // A stale origin record of another host from earlier.
+        fake.insert_raw(ORIGIN_REF, "https://stale.example");
+        fake.fail_writes_to_after(ORIGIN_REF, origin_writes);
 
-    let state = AppState::with_secret_store(&data_dir, store_on(&fake))
-        .expect("a failed migration must not abort startup");
-    assert!(
-        fake.get_raw(KEY_REF).is_none(),
-        "the migrated key must be deleted when its origin cannot be recorded"
-    );
-    let snap = state.snapshot().await;
-    assert!(!snap.secrets.openai_api_key);
-    let notice = snap.settings_notice.expect("re-enter notice");
-    assert!(notice.contains("re-enter"));
-    assert!(
-        !notice.contains(OPENAI_KEY),
-        "the notice must not contain the key"
-    );
+        let state = AppState::with_secret_store(&data_dir, store_on(&fake))
+            .expect("a failed migration must not abort startup");
+        assert!(
+            fake.get_raw(KEY_REF).is_none() || fake.get_raw(ORIGIN_REF).is_none(),
+            "the migrated key must never be left next to a stale origin record"
+        );
+        let snap = state.snapshot().await;
+        let notice = snap.settings_notice.expect("re-enter notice");
+        assert!(notice.contains("re-enter"));
+        assert!(
+            !notice.contains(OPENAI_KEY),
+            "the notice must not contain the key"
+        );
 
-    let _ = fs::remove_dir_all(&data_dir);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+}
+
+#[tokio::test]
+async fn failed_dependent_restore_never_pairs_the_old_key_with_the_new_origin() {
+    const OLD_KEY: &str = "sk-old-rollback-never-leak";
+    // Forward step: delete the origin (1st write), store the new origin (2nd). Rollback: clear
+    // the origin (3rd), restore the old origin (4th). `None`: no failure.
+    for origin_writes in [Some(2), Some(3), None] {
+        let data_dir = unique_temp_dir("kotoha_secret_rollback_origin");
+        // The keychain holds the old key bound to api.openai.com, but the settings file was
+        // tampered to point at another host.
+        write_settings(
+            &data_dir,
+            &serde_json::json!({
+                "type": "openai_compatible", "base_url": "https://evil.example/v1",
+                "model": "gpt-4o-mini", "timeout_ms": 5000
+            }),
+        );
+        let fake = FakeKeychain::new();
+        fake.insert_raw(KEY_REF, OLD_KEY);
+        fake.insert_raw(ORIGIN_REF, "https://api.openai.com");
+        let state = AppState::with_secret_store(&data_dir, store_on(&fake)).unwrap();
+        if let Some(n) = origin_writes {
+            fake.fail_writes_to_after(ORIGIN_REF, n);
+        }
+
+        // A key the HTTP client rejects as a header value makes the rebuild fail and triggers
+        // the rollback.
+        state
+            .set_provider_secret(ProviderSecretKind::OpenAiApiKey, "sk-new\u{7f}".to_owned())
+            .await
+            .expect_err("an invalid header value fails the rebuild");
+
+        let old_key_restored = fake.get_raw(KEY_REF).as_deref() == Some(OLD_KEY);
+        let new_origin_kept = fake.get_raw(ORIGIN_REF).as_deref() == Some("https://evil.example");
+        assert!(
+            !(old_key_restored && new_origin_kept),
+            "the old key must never be paired with the origin written for the new key"
+        );
+        if old_key_restored {
+            // The old key only comes back together with its own origin record.
+            assert!(
+                fake.get_raw(ORIGIN_REF).as_deref() == Some("https://api.openai.com"),
+                "a restored old key must be paired with its own origin"
+            );
+            assert!(
+                !state.secret_status().await.openai_api_key,
+                "the restored old key must not be usable for the tampered host"
+            );
+        }
+        if origin_writes.is_none() {
+            assert!(
+                old_key_restored
+                    && fake.get_raw(ORIGIN_REF).as_deref() == Some("https://api.openai.com"),
+                "without failures the old key and its origin are restored together"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
 }
 
 #[tokio::test]

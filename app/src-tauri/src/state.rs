@@ -18,7 +18,7 @@ use kotoha_protocol::resolve_endpoint;
 use kotoha_setup::{
     cleanup_stale_part_files, discover_mumble_plugin_dirs, plugin_filename, AppSettings,
     DownloadPhase, DownloadProgress, FileSettingsStore, MumblePluginDirKind, OverlayStyleSettings,
-    PluginInstallOutcome, TargetPlatform,
+    PluginInstallOutcome, TargetPlatform, LEGACY_SECRETS_LOCKED_MESSAGE,
 };
 use kotoha_translate_http::HttpTranslatorFactory;
 use kotoha_translate_local::LocalNmtTranslatorFactory;
@@ -739,6 +739,9 @@ impl AppState {
         // the OpenAI-compatible provider at another origin drops the stored key so it can never
         // be sent to the new host.
         let effective_config = config;
+        next.translation_provider = effective_config.clone();
+        // Refuse an unsavable change before any side effect (secret deletion, hot swap).
+        self.ensure_can_save(&next)?;
         for secret_ref in
             effective_config.secrets_invalidated_by_change_from(&current.translation_provider)
         {
@@ -746,7 +749,6 @@ impl AppState {
                 .await
                 .map_err(|err| format!("failed to clear provider secret: {err}"))?;
         }
-        next.translation_provider = effective_config.clone();
 
         let factory = self.translator_factory();
         let model_bin_path = match &effective_config {
@@ -845,6 +847,7 @@ impl AppState {
             return Err("secret value must not be empty (use clear to remove it)".to_owned());
         }
         let _write_tx = self.settings_write_mutex.lock().await;
+        self.ensure_secret_changeable(kind)?;
         let config = self.settings.read().await.translation_provider.clone();
         if !kind.applies_to(&config) {
             return Err(
@@ -921,29 +924,54 @@ impl AppState {
             .map_err(|_| secret_task_failed())?
     }
 
-    /// Writes back the previous values of a failed secret update. Failures are logged with a
-    /// fixed message (never the value or the key name) and do not stop the remaining entries.
+    /// Writes back the previous values of a failed secret update without ever leaving a value
+    /// paired with a dependent record that belongs to another value (fail closed).
     ///
     /// `backup[0]` is the updated secret, the rest are its dependents
     /// ([`ProviderSecretKind::dependent_refs_to_clear`], e.g. the OpenAI-compatible key's origin
-    /// record or the GAS bearer token). If the updated secret cannot be restored, its new value
-    /// stays, so the dependents are cleared instead of restored: an old origin record (or an old
-    /// bearer token) is never paired with the new value (fail closed).
+    /// record or the GAS bearer token). The order is:
+    ///
+    /// 1. Clear the dependents. If that fails, stop: the new value and its new dependents stay
+    ///    together, which is consistent.
+    /// 2. Restore the updated secret. If that fails, stop: the new value stays without
+    ///    dependents (for the OpenAI-compatible key: without origin, so it is never sent).
+    /// 3. Restore the dependents. If one fails, delete the restored secret, so the old value is
+    ///    never paired with a dependent written for the new one.
+    ///
+    /// Failures are logged with a fixed message (never the value or the key name).
     async fn restore_secrets(&self, backup: Vec<(SecretRef, Option<Secret>)>) {
-        let mut primary_restored = true;
-        for (index, (secret_ref, old)) in backup.into_iter().enumerate() {
-            let restored = match old {
-                Some(value) if primary_restored => self.set_secret(secret_ref, value).await,
-                _ => self.delete_secret(secret_ref).await,
-            };
-            if index == 0 && restored.is_err() {
-                primary_restored = false;
+        let mut entries = backup.into_iter();
+        let Some((primary_ref, primary_old)) = entries.next() else {
+            return;
+        };
+        let dependents: Vec<(SecretRef, Option<Secret>)> = entries.collect();
+
+        for (dep_ref, _) in &dependents {
+            if self.delete_secret(dep_ref.clone()).await.is_err() {
+                warn_restore_failed();
+                return;
             }
-            if restored.is_err() {
-                eprintln!(
-                    "warning: failed to restore a previous provider secret after a failed update; \
-                     please re-enter it"
-                );
+        }
+
+        let restored = match primary_old {
+            Some(value) => self.set_secret(primary_ref.clone(), value).await,
+            None => self.delete_secret(primary_ref.clone()).await,
+        };
+        if restored.is_err() {
+            warn_restore_failed();
+            return;
+        }
+
+        for (dep_ref, old) in dependents {
+            let Some(value) = old else {
+                continue;
+            };
+            if self.set_secret(dep_ref, value).await.is_err() {
+                warn_restore_failed();
+                if self.delete_secret(primary_ref).await.is_err() {
+                    warn_restore_failed();
+                }
+                return;
             }
         }
     }
@@ -954,6 +982,7 @@ impl AppState {
         kind: ProviderSecretKind,
     ) -> Result<SecretStatusDto, String> {
         let _write_tx = self.settings_write_mutex.lock().await;
+        self.ensure_secret_changeable(kind)?;
         self.delete_secret(kind.secret_ref())
             .await
             .map_err(|err| format!("failed to clear secret: {err}"))?;
@@ -1011,6 +1040,7 @@ impl AppState {
             next.glossary.glossary_dir =
                 normalize_optional_dir(next.glossary.glossary_dir.as_deref());
         }
+        self.ensure_can_save(&next)?;
 
         let target_dir = next
             .glossary
@@ -1229,7 +1259,9 @@ impl AppState {
         }
     }
 
-    async fn persist_settings_async(&self, settings: AppSettings) -> Result<(), String> {
+    /// Checks that `next` may be saved. Mutating methods call this before any side effect, so a
+    /// refused change leaves secrets, the translator and the in-memory settings untouched.
+    fn ensure_can_save(&self, next: &AppSettings) -> Result<(), String> {
         if self.settings_save_blocked {
             return Err(
                 "settings cannot be saved in this session because the existing settings file \
@@ -1238,6 +1270,22 @@ impl AppState {
                     .to_owned(),
             );
         }
+        self.settings_store
+            .ensure_preserves_legacy_secrets(next)
+            .map_err(|_| LEGACY_SECRETS_LOCKED_MESSAGE.to_owned())
+    }
+
+    /// Refuses to set or clear `kind` while its only durable copy is a legacy plaintext field
+    /// kept in the settings file (the file's value would win again after a restart).
+    fn ensure_secret_changeable(&self, kind: ProviderSecretKind) -> Result<(), String> {
+        if self.settings_store.retains_legacy_secret(kind) {
+            return Err(LEGACY_SECRETS_LOCKED_MESSAGE.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn persist_settings_async(&self, settings: AppSettings) -> Result<(), String> {
+        self.ensure_can_save(&settings)?;
         let store = self.settings_store.clone();
         spawn_blocking(move || {
             store
@@ -1473,6 +1521,13 @@ pub fn resolve_app_data_dir() -> PathBuf {
     PathBuf::from(".kotoha")
 }
 
+fn warn_restore_failed() {
+    eprintln!(
+        "warning: failed to restore a previous provider secret after a failed update; please \
+         re-enter it"
+    );
+}
+
 fn secret_task_failed() -> CoreError {
     CoreError::SecretStore("secret store task failed".to_owned())
 }
@@ -1491,11 +1546,17 @@ struct OriginBoundTranslatorFactory {
 
 impl TranslatorFactory for OriginBoundTranslatorFactory {
     fn create(&self, config: &TranslationProviderConfig) -> Result<Arc<dyn Translator>, CoreError> {
-        if matches!(config, TranslationProviderConfig::LocalModel { .. }) {
-            return self.local_factory.create(config);
+        match config {
+            TranslationProviderConfig::LocalModel { .. } => self.local_factory.create(config),
+            TranslationProviderConfig::OpenAiCompatible { .. }
+            | TranslationProviderConfig::DeepL { .. }
+            | TranslationProviderConfig::GoogleCloud { .. }
+            | TranslationProviderConfig::GasWebhook { .. }
+            | TranslationProviderConfig::Mock { .. } => {
+                let view = OriginBoundSecrets::new(self.secrets.clone(), config);
+                HttpTranslatorFactory::with_secret_store(Arc::new(view)).create(config)
+            }
         }
-        let view = OriginBoundSecrets::new(self.secrets.clone(), config);
-        HttpTranslatorFactory::with_secret_store(Arc::new(view)).create(config)
     }
 }
 
