@@ -6,7 +6,8 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager};
 
-use crate::commands::{apply_overlay_lock, apply_overlay_visibility};
+use crate::commands::{apply_overlay_visibility, toggle_overlay_lock};
+use crate::shortcut::TOGGLE_LOCK_SHORTCUT;
 use crate::state::AppState;
 
 const MENU_ID_TOGGLE_OVERLAY: &str = "toggle_overlay";
@@ -28,7 +29,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), tauri::Error> {
         MENU_ID_TOGGLE_LOCK,
         "オーバーレイ位置ロック切替",
         true,
-        None::<&str>,
+        Some(TOGGLE_LOCK_SHORTCUT),
     )?;
     let open_settings_item = MenuItem::with_id(
         app,
@@ -78,8 +79,7 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<Arc<AppState>>().inner().clone();
-                let next_locked = !state.snapshot().await.overlay_options.locked;
-                let _ = apply_overlay_lock(&app_handle, &state, next_locked).await;
+                let _ = toggle_overlay_lock(&app_handle, &state).await;
             });
         }
         MENU_ID_OPEN_SETTINGS => {

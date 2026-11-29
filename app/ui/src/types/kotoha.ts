@@ -23,6 +23,7 @@ export type { ModelDownloadStatus } from './generated/ModelDownloadStatus';
 export type { ModelFile } from './generated/ModelFile';
 export type { ModelProfile } from './generated/ModelProfile';
 export type { OverlayDisplayOptions } from './generated/OverlayDisplayOptions';
+export type { OverlayFontFamily } from './generated/OverlayFontFamily';
 export type { OverlayStyleUpdateInput } from './generated/OverlayStyleUpdateInput';
 export type { PluginInstallResult } from './generated/PluginInstallResult';
 export type { PluginInstallStatus } from './generated/PluginInstallStatus';

@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod commands;
 pub mod secrets;
+pub mod shortcut;
 pub mod state;
 pub mod tray;
 pub mod ts_bindings;
@@ -13,6 +14,7 @@ use tauri::Manager;
 use tokio::sync::watch;
 
 use crate::bridge::spawn_background_pipeline;
+use crate::shortcut::setup_shortcuts;
 use crate::state::{resolve_app_data_dir, AppState};
 use crate::tray::setup_tray;
 
@@ -63,17 +65,20 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state = handle.state::<Arc<AppState>>().inner().clone();
-            let initial_locked = tauri::async_runtime::block_on(async {
-                state.snapshot().await.overlay_options.locked
-            });
+            let initial_overlay =
+                tauri::async_runtime::block_on(async { state.snapshot().await.overlay_options });
 
             if let Some(overlay_window) = app.get_webview_window("overlay") {
-                let _ = overlay_window.set_ignore_cursor_events(initial_locked);
+                let _ = overlay_window.set_ignore_cursor_events(initial_overlay.locked);
+            }
+            if commands::apply_overlay_window_height(&handle, &initial_overlay).is_err() {
+                eprintln!("warning: failed to size the overlay window at startup");
             }
 
             if let Err(err) = setup_tray(&handle) {
                 eprintln!("warning: failed to initialize system tray icon: {err}");
             }
+            setup_shortcuts(&handle);
             spawn_background_pipeline(handle, shutdown_rx);
             Ok(())
         })

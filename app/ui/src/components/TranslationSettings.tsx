@@ -11,12 +11,21 @@ import type {
   GlossarySettingsState,
   ModelProfile,
   OverlayDisplayOptions,
+  OverlayFontFamily,
   ProviderSecretKind,
   SecretStatus,
   TranslationProviderConfig,
   TranslationProviderType,
   TranslatorStatus,
 } from '../types/kotoha';
+import { TOGGLE_LOCK_SHORTCUT_LABEL } from './overlayStyle';
+
+const FONT_FAMILY_OPTIONS: ReadonlyArray<{ value: OverlayFontFamily; label: string }> = [
+  { value: 'sans_serif', label: 'Sans-serif (ゴシック)' },
+  { value: 'serif', label: 'Serif (明朝)' },
+  { value: 'rounded', label: 'Rounded (丸ゴシック)' },
+  { value: 'monospace', label: 'Monospace' },
+];
 
 export interface TranslationSettingsProps {
   srcLang: string;
@@ -151,6 +160,9 @@ export function TranslationSettings({
   onChangeOverlayOptions,
   onChangeGlossarySettings,
 }: TranslationSettingsProps) {
+  const setOverlay = (patch: Partial<OverlayDisplayOptions>) =>
+    onChangeOverlayOptions({ ...overlayOptions, ...patch });
+
   const handleProviderSelect = (nextType: TranslationProviderType) => {
     if (nextType !== provider.type) {
       onChangeProvider(createDefaultProviderConfig(nextType));
@@ -684,24 +696,23 @@ export function TranslationSettings({
         </label>
       </div>
 
-      <div className="settings-section">
+      <div className="settings-section" data-testid="overlay-appearance-section">
         <h2 className="section-title">Overlay Appearance</h2>
         <div className="field-grid two-col">
           <label className="field">
             <span className="field-label">Max Visible Lines ({overlayOptions.max_lines})</span>
             <input
               id="overlay-max-lines"
+              data-testid="overlay-max-lines"
               type="range"
               min={1}
-              max={6}
+              max={10}
               value={overlayOptions.max_lines}
-              onChange={(e) =>
-                onChangeOverlayOptions({
-                  ...overlayOptions,
-                  max_lines: Number(e.target.value),
-                })
-              }
+              onChange={(e) => setOverlay({ max_lines: Number(e.target.value) })}
             />
+            <span className="field-hint">
+              折り返しを含めた実際の行数です。オーバーレイの高さはこの行数で固定されます。
+            </span>
           </label>
           <label className="field">
             <span className="field-label">
@@ -709,17 +720,108 @@ export function TranslationSettings({
             </span>
             <input
               id="overlay-font-size"
+              data-testid="overlay-font-size"
               type="range"
-              min={14}
-              max={28}
+              min={12}
+              max={48}
               value={overlayOptions.font_size_px}
-              onChange={(e) =>
-                onChangeOverlayOptions({
-                  ...overlayOptions,
-                  font_size_px: Number(e.target.value),
-                })
-              }
+              onChange={(e) => setOverlay({ font_size_px: Number(e.target.value) })}
             />
+          </label>
+          <label className="field">
+            <span className="field-label">Font Family</span>
+            <select
+              id="overlay-font-family"
+              data-testid="overlay-font-family"
+              value={overlayOptions.font_family}
+              onChange={(e) =>
+                setOverlay({ font_family: e.target.value as OverlayFontFamily })
+              }
+            >
+              {FONT_FAMILY_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field">
+            <span className="field-label">Font Weight ({overlayOptions.font_weight})</span>
+            <input
+              id="overlay-font-weight"
+              data-testid="overlay-font-weight"
+              type="range"
+              min={100}
+              max={900}
+              step={100}
+              value={overlayOptions.font_weight}
+              onChange={(e) => setOverlay({ font_weight: Number(e.target.value) })}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">
+              Line Height ({overlayOptions.line_height.toFixed(2)})
+            </span>
+            <input
+              id="overlay-line-height"
+              data-testid="overlay-line-height"
+              type="range"
+              min={1}
+              max={2.5}
+              step={0.05}
+              value={overlayOptions.line_height}
+              onChange={(e) => setOverlay({ line_height: Number(e.target.value) })}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">
+              Text Outline ({overlayOptions.outline_px === 0 ? 'shadow only' : `${overlayOptions.outline_px}px`})
+            </span>
+            <input
+              id="overlay-outline"
+              data-testid="overlay-outline"
+              type="range"
+              min={0}
+              max={6}
+              value={overlayOptions.outline_px}
+              onChange={(e) => setOverlay({ outline_px: Number(e.target.value) })}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">
+              Background Opacity ({Math.round(overlayOptions.background_opacity * 100)}%)
+            </span>
+            <input
+              id="overlay-background-opacity"
+              data-testid="overlay-background-opacity"
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={overlayOptions.background_opacity}
+              onChange={(e) => setOverlay({ background_opacity: Number(e.target.value) })}
+            />
+          </label>
+          <label className="field">
+            <span className="field-label">
+              Display Duration (
+              {overlayOptions.fade_out_seconds === 0
+                ? 'never fade'
+                : `fade after ${overlayOptions.fade_out_seconds}s`}
+              )
+            </span>
+            <input
+              id="overlay-fade-out-seconds"
+              data-testid="overlay-fade-out-seconds"
+              type="range"
+              min={0}
+              max={60}
+              value={overlayOptions.fade_out_seconds}
+              onChange={(e) => setOverlay({ fade_out_seconds: Number(e.target.value) })}
+            />
+            <span className="field-hint">
+              新しい発話がない状態がこの秒数続くと字幕をフェードアウトします（0 で常に表示）。
+            </span>
           </label>
         </div>
         <div className="toggle-row">
@@ -728,30 +830,32 @@ export function TranslationSettings({
               id="show-source-text-checkbox"
               type="checkbox"
               checked={overlayOptions.show_source_text}
-              onChange={(e) =>
-                onChangeOverlayOptions({
-                  ...overlayOptions,
-                  show_source_text: e.target.checked,
-                })
-              }
+              onChange={(e) => setOverlay({ show_source_text: e.target.checked })}
             />
-            <span>Show original source text beneath translated subtitle</span>
+            <span>Show original source text above translated subtitle</span>
+          </label>
+          <label className="checkbox-field">
+            <input
+              id="show-speaker-name-checkbox"
+              type="checkbox"
+              checked={overlayOptions.show_speaker_name}
+              onChange={(e) => setOverlay({ show_speaker_name: e.target.checked })}
+            />
+            <span>Show speaker name</span>
           </label>
           <label className="checkbox-field">
             <input
               id="lock-overlay-checkbox"
               type="checkbox"
               checked={overlayOptions.locked}
-              onChange={(e) =>
-                onChangeOverlayOptions({
-                  ...overlayOptions,
-                  locked: e.target.checked,
-                })
-              }
+              onChange={(e) => setOverlay({ locked: e.target.checked })}
             />
             <span>Lock overlay for mouse click-through</span>
           </label>
         </div>
+        <p className="field-hint" data-testid="overlay-lock-shortcut-hint">
+          ロックの切り替えはトレイメニューまたは {TOGGLE_LOCK_SHORTCUT_LABEL}（macOS は ⌘+Option+L）でも行えます。
+        </p>
       </div>
     </section>
   );

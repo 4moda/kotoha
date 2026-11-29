@@ -5,15 +5,15 @@ use std::sync::Arc;
 
 use kotoha_core::domain::{ProviderSecretKind, TranslationProviderConfig};
 use kotoha_setup::{install_plugin, ModelDownloader, PluginInstallOutcome, SetupError};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State};
 
 use crate::bridge::emit_overlay_style_changed;
 use crate::state::{
-    map_plugin_install_outcome, resolve_mumble_plugin_bytes, validate_custom_plugin_dir,
-    AppRuntimeStateDto, AppState, DownloadProgressEventDto, GlossarySettingsStateDto,
-    HostOsPlatform, ModelDownloadStatus, OverlayDisplayOptionsDto, OverlayStyleUpdateInput,
-    PluginInstallResultDto, PluginInstallStatus, SecretStatusDto, EVENT_DOWNLOAD_PROGRESS,
-    EVENT_OVERLAY_LOCK_CHANGED,
+    map_plugin_install_outcome, overlay_window_height, resolve_mumble_plugin_bytes,
+    validate_custom_plugin_dir, AppRuntimeStateDto, AppState, DownloadProgressEventDto,
+    GlossarySettingsStateDto, HostOsPlatform, ModelDownloadStatus, OverlayDisplayOptionsDto,
+    OverlayStyleUpdateInput, PluginInstallResultDto, PluginInstallStatus, SecretStatusDto,
+    EVENT_DOWNLOAD_PROGRESS, EVENT_OVERLAY_LOCK_CHANGED,
 };
 
 /// Returns the complete runtime snapshot for the React UI.
@@ -290,6 +290,9 @@ pub async fn update_overlay_style(
         apply_window_ignore_cursor(&app, updated.locked)?;
         let _ = app.emit(EVENT_OVERLAY_LOCK_CHANGED, updated.locked);
     }
+    if apply_overlay_window_height(&app, &updated).is_err() {
+        eprintln!("warning: failed to resize the overlay window");
+    }
     let _ = emit_overlay_style_changed(&app, &updated);
     Ok(updated)
 }
@@ -315,6 +318,16 @@ pub async fn apply_overlay_lock(
     Ok(updated)
 }
 
+/// Flips the overlay lock (click-through) state. Shared by the tray menu and the global
+/// shortcut, so the overlay itself never needs a button.
+pub async fn toggle_overlay_lock(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+) -> Result<OverlayDisplayOptionsDto, String> {
+    let next_locked = !state.snapshot().await.overlay_options.locked;
+    apply_overlay_lock(app, state, next_locked).await
+}
+
 /// Helper shared between the Tauri command and system tray menu for toggling overlay visibility.
 pub async fn apply_overlay_visibility(
     app: &AppHandle,
@@ -334,6 +347,41 @@ pub async fn apply_overlay_visibility(
         }
     }
     Ok(next_visible)
+}
+
+/// Resizes the overlay window to fit the configured subtitle region
+/// ([`overlay_window_height`]), keeping its bottom edge where it was. The width is unchanged.
+pub fn apply_overlay_window_height(
+    app: &AppHandle,
+    options: &OverlayDisplayOptionsDto,
+) -> Result<(), String> {
+    let Some(window) = app.get_webview_window("overlay") else {
+        return Ok(());
+    };
+    let failed = |_| "failed to resize the overlay window".to_owned();
+    let scale = window.scale_factor().map_err(failed)?;
+    let size = window
+        .inner_size()
+        .map_err(failed)?
+        .to_logical::<f64>(scale);
+    let target = overlay_window_height(options);
+    if (size.height - target).abs() < 0.5 {
+        return Ok(());
+    }
+    let position = window
+        .outer_position()
+        .map_err(failed)?
+        .to_logical::<f64>(scale);
+    window
+        .set_size(LogicalSize::new(size.width, target))
+        .map_err(failed)?;
+    window
+        .set_position(LogicalPosition::new(
+            position.x,
+            position.y + size.height - target,
+        ))
+        .map_err(failed)?;
+    Ok(())
 }
 
 fn apply_window_ignore_cursor(app: &AppHandle, locked: bool) -> Result<(), String> {

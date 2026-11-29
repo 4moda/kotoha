@@ -153,6 +153,7 @@ async fn app_state_persists_sanitized_provider_secrets_glossary_overlay_and_wiza
             locked: Some(false),
             font_size_px: Some(22),
             background_opacity: Some(0.9),
+            ..OverlayStyleUpdateInput::default()
         })
         .await
         .expect("update_overlay_style should succeed");
@@ -837,4 +838,99 @@ fn custom_plugin_dir_must_be_an_existing_absolute_directory_and_is_canonicalized
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn overlay_typography_updates_persist_and_out_of_range_values_are_rejected() {
+    use kotoha_setup::OverlayFontFamily;
+
+    let data_dir = unique_temp_dir("kotoha_tauri_overlay_typography");
+    let state = new_state(&data_dir).expect("AppState::new");
+
+    let defaults = state.snapshot().await.overlay_options;
+    assert!(defaults.show_speaker_name);
+    assert_eq!(defaults.font_family, OverlayFontFamily::SansSerif);
+    assert_eq!(defaults.fade_out_seconds, 8);
+
+    let updated = state
+        .update_overlay_style(OverlayStyleUpdateInput {
+            show_speaker_name: Some(false),
+            font_family: Some(OverlayFontFamily::Rounded),
+            font_weight: Some(800),
+            line_height: Some(1.8),
+            outline_px: Some(4),
+            fade_out_seconds: Some(20),
+            background_opacity: Some(0.0),
+            ..OverlayStyleUpdateInput::default()
+        })
+        .await
+        .expect("valid overlay typography update");
+    assert!(!updated.show_speaker_name);
+    assert_eq!(updated.font_family, OverlayFontFamily::Rounded);
+    assert_eq!(updated.font_weight, 800);
+    assert!((updated.line_height - 1.8).abs() < 1e-6);
+    assert_eq!(updated.outline_px, 4);
+    assert_eq!(updated.fade_out_seconds, 20);
+    assert!(updated.background_opacity.abs() < 1e-6);
+
+    // Out-of-range values are refused by the settings store and leave the state unchanged.
+    for bad in [
+        OverlayStyleUpdateInput {
+            font_weight: Some(950),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            line_height: Some(3.0),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            outline_px: Some(9),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            fade_out_seconds: Some(301),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            max_lines: Some(0),
+            ..OverlayStyleUpdateInput::default()
+        },
+    ] {
+        assert!(state.update_overlay_style(bad).await.is_err());
+    }
+    assert_eq!(state.snapshot().await.overlay_options, updated);
+
+    let reloaded = new_state(&data_dir).expect("AppState reload");
+    assert_eq!(reloaded.snapshot().await.overlay_options, updated);
+
+    let json = serde_json::to_value(&updated).expect("serialize overlay options");
+    assert_eq!(json["font_family"], "rounded");
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn overlay_window_height_fits_the_fixed_subtitle_region() {
+    use kotoha_app_lib::state::{overlay_window_height, OVERLAY_WINDOW_CHROME_PX};
+
+    let data_dir = unique_temp_dir("kotoha_tauri_overlay_window_height");
+    let state = new_state(&data_dir).expect("AppState::new");
+    let mut options = state.snapshot().await.overlay_options;
+
+    // Defaults: 4 lines x 20px x 1.4 = 112px region (no float-noise pixel), matching the
+    // initial window height in tauri.conf.json.
+    assert!((overlay_window_height(&options) - (112.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+    assert!((overlay_window_height(&options) - 174.0).abs() < 1e-9);
+
+    // Large settings that overflowed the old fixed 220px window now grow it.
+    options.font_size_px = 48;
+    assert!((overlay_window_height(&options) - (269.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+    options.font_size_px = 20;
+    options.max_lines = 10;
+    assert!((overlay_window_height(&options) - (280.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+    options.max_lines = 1;
+    options.line_height = 1.35;
+    assert!((overlay_window_height(&options) - (27.0 + OVERLAY_WINDOW_CHROME_PX)).abs() < 1e-9);
+
+    let _ = fs::remove_dir_all(&data_dir);
 }

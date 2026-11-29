@@ -16,6 +16,7 @@ use kotoha_core::domain::{
     SecretRef, SecretWriter, TranslationProviderConfig, DEFAULT_HOTWORDS_SCORE,
 };
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::error::SetupError;
 
@@ -25,11 +26,32 @@ pub const DEFAULT_OVERLAY_OPACITY: f32 = 0.82;
 /// Default overlay subtitle font size in pixels (`20`).
 pub const DEFAULT_OVERLAY_FONT_SIZE_PX: u16 = 20;
 
-/// Default maximum visible subtitle cards/lines in the overlay (`4`).
+/// Default maximum rendered subtitle text lines in the overlay (`4`).
 pub const DEFAULT_OVERLAY_MAX_LINES: u8 = 4;
 
-/// Default subtitle auto-fade delay in seconds (`12`).
-pub const DEFAULT_OVERLAY_FADE_OUT_SECONDS: u16 = 12;
+/// Default subtitle auto-fade delay in seconds (`8`).
+pub const DEFAULT_OVERLAY_FADE_OUT_SECONDS: u16 = 8;
+
+/// Default subtitle font weight (`600`).
+pub const DEFAULT_OVERLAY_FONT_WEIGHT: u16 = 600;
+
+/// Default subtitle line height as a multiple of the font size (`1.4`).
+pub const DEFAULT_OVERLAY_LINE_HEIGHT: f32 = 1.4;
+
+/// Default subtitle text outline width in pixels (`2`).
+pub const DEFAULT_OVERLAY_OUTLINE_PX: u8 = 2;
+
+/// Allowed subtitle font weights (CSS numeric weights, multiples of 100).
+pub const OVERLAY_FONT_WEIGHT_RANGE: std::ops::RangeInclusive<u16> = 100..=900;
+
+/// Allowed subtitle line heights (multiple of the font size).
+pub const OVERLAY_LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 1.0..=2.5;
+
+/// Allowed subtitle outline widths in pixels (`0` = no outline, drop shadow only).
+pub const OVERLAY_OUTLINE_PX_RANGE: std::ops::RangeInclusive<u8> = 0..=6;
+
+/// Allowed auto-fade delays in seconds (`0` = never fade).
+pub const OVERLAY_FADE_OUT_SECONDS_RANGE: std::ops::RangeInclusive<u16> = 0..=300;
 
 /// Default overlay X position (`80`).
 pub const DEFAULT_OVERLAY_POSITION_X: i32 = 80;
@@ -49,19 +71,68 @@ pub const SETTINGS_FILENAME: &str = "kotoha-settings.json";
 /// Placeholder older builds wrote instead of a real secret; never migrated as a value.
 const LEGACY_SECRET_SENTINEL: &str = "__KOTOHA_SECRET_STORE__";
 
+/// Subtitle font family preset. The UI maps each preset to a CSS font stack, so no
+/// user-supplied CSS ever reaches the overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayFontFamily {
+    /// System UI sans-serif (Japanese gothic) stack.
+    #[default]
+    SansSerif,
+    /// Serif (Japanese mincho) stack.
+    Serif,
+    /// Rounded sans-serif stack (falls back to sans-serif).
+    Rounded,
+    /// Monospace stack.
+    Monospace,
+}
+
+const fn default_show_speaker_name() -> bool {
+    true
+}
+
+const fn default_font_weight() -> u16 {
+    DEFAULT_OVERLAY_FONT_WEIGHT
+}
+
+const fn default_line_height() -> f32 {
+    DEFAULT_OVERLAY_LINE_HEIGHT
+}
+
+const fn default_outline_px() -> u8 {
+    DEFAULT_OVERLAY_OUTLINE_PX
+}
+
 /// Persistent styling and geometry preferences for the transparent subtitle overlay window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayStyleSettings {
-    /// Background / window opacity in `0.1..=1.0`.
+    /// Background opacity in `0.0..=1.0` (`0.0` = fully transparent; the text outline keeps
+    /// subtitles readable).
     pub opacity: f32,
     /// Subtitle font size in pixels (`10..=72`).
     pub font_size_px: u16,
-    /// Maximum visible subtitle lines/cards (`1..=20`).
+    /// Maximum rendered subtitle text lines (`1..=20`); the overlay height is fixed to this many
+    /// lines.
     pub max_lines: u8,
     /// Whether to display original source speech alongside translated text.
     pub show_source_text: bool,
-    /// Seconds before idle subtitle cards fade out (`0` = never fade).
+    /// Seconds without new speech before subtitles fade out (`0..=300`, `0` = never fade).
     pub fade_out_seconds: u16,
+    /// Whether to prefix each utterance with the speaker name.
+    #[serde(default = "default_show_speaker_name")]
+    pub show_speaker_name: bool,
+    /// Subtitle font family preset.
+    #[serde(default)]
+    pub font_family: OverlayFontFamily,
+    /// Subtitle font weight (`100..=900`, multiples of 100).
+    #[serde(default = "default_font_weight")]
+    pub font_weight: u16,
+    /// Line height as a multiple of the font size (`1.0..=2.5`).
+    #[serde(default = "default_line_height")]
+    pub line_height: f32,
+    /// Text outline width in pixels (`0..=6`, `0` = drop shadow only).
+    #[serde(default = "default_outline_px")]
+    pub outline_px: u8,
     /// When `true`, overlay is click-through and locked in position.
     pub locked: bool,
     /// Screen X coordinate in logical pixels.
@@ -82,6 +153,11 @@ impl Default for OverlayStyleSettings {
             max_lines: DEFAULT_OVERLAY_MAX_LINES,
             show_source_text: true,
             fade_out_seconds: DEFAULT_OVERLAY_FADE_OUT_SECONDS,
+            show_speaker_name: true,
+            font_family: OverlayFontFamily::SansSerif,
+            font_weight: DEFAULT_OVERLAY_FONT_WEIGHT,
+            line_height: DEFAULT_OVERLAY_LINE_HEIGHT,
+            outline_px: DEFAULT_OVERLAY_OUTLINE_PX,
             locked: true,
             position_x: DEFAULT_OVERLAY_POSITION_X,
             position_y: DEFAULT_OVERLAY_POSITION_Y,
@@ -92,31 +168,34 @@ impl Default for OverlayStyleSettings {
 }
 
 impl OverlayStyleSettings {
-    /// Validates geometry, opacity, font size, and line count bounds.
+    /// Validates geometry, opacity, typography, line count and fade bounds.
     pub fn validate(&self) -> Result<(), SetupError> {
-        if !self.opacity.is_finite() || !(0.1..=1.0).contains(&self.opacity) {
-            return Err(SetupError::InvalidConfig(format!(
-                "overlay.opacity must be finite and within 0.1..=1.0, got {}",
-                self.opacity
-            )));
+        let invalid = |message: &str| Err(SetupError::InvalidConfig(message.to_owned()));
+        if !self.opacity.is_finite() || !(0.0..=1.0).contains(&self.opacity) {
+            return invalid("overlay.opacity must be finite and within 0.0..=1.0");
         }
         if !(10..=72).contains(&self.font_size_px) {
-            return Err(SetupError::InvalidConfig(format!(
-                "overlay.font_size_px must be within 10..=72, got {}",
-                self.font_size_px
-            )));
+            return invalid("overlay.font_size_px must be within 10..=72");
         }
         if !(1..=20).contains(&self.max_lines) {
-            return Err(SetupError::InvalidConfig(format!(
-                "overlay.max_lines must be within 1..=20, got {}",
-                self.max_lines
-            )));
+            return invalid("overlay.max_lines must be within 1..=20");
+        }
+        if !OVERLAY_FONT_WEIGHT_RANGE.contains(&self.font_weight)
+            || !self.font_weight.is_multiple_of(100)
+        {
+            return invalid("overlay.font_weight must be a multiple of 100 within 100..=900");
+        }
+        if !self.line_height.is_finite() || !OVERLAY_LINE_HEIGHT_RANGE.contains(&self.line_height) {
+            return invalid("overlay.line_height must be finite and within 1.0..=2.5");
+        }
+        if !OVERLAY_OUTLINE_PX_RANGE.contains(&self.outline_px) {
+            return invalid("overlay.outline_px must be within 0..=6");
+        }
+        if !OVERLAY_FADE_OUT_SECONDS_RANGE.contains(&self.fade_out_seconds) {
+            return invalid("overlay.fade_out_seconds must be within 0..=300");
         }
         if self.width == 0 || self.height == 0 {
-            return Err(SetupError::InvalidConfig(format!(
-                "overlay dimensions must be non-zero, got {}x{}",
-                self.width, self.height
-            )));
+            return invalid("overlay dimensions must be non-zero");
         }
         Ok(())
     }
