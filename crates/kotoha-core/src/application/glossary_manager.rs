@@ -39,8 +39,8 @@ impl GlossaryManager {
 
     /// Creates a [`GlossaryManager`] pre-populated with in-memory `profiles`.
     ///
-    /// Rejects duplicate profile names (with the same `(src_lang, tgt_lang)` pair or name collision)
-    /// via [`Self::from_profiles_checked`]; by default all loaded profiles are enabled in slice order
+    /// Rejects duplicate profiles (same name and same language pair; the same name with a
+    /// different language pair is allowed); by default all loaded profiles are enabled in slice order
     /// unless overridden via [`Self::set_enabled_profiles`] or [`Self::apply_settings`].
     pub fn from_profiles_checked(
         src_lang: LanguageCode,
