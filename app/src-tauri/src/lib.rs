@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod commands;
 pub mod secrets;
+pub mod shortcut;
 pub mod state;
 pub mod tray;
 pub mod ts_bindings;
@@ -13,6 +14,7 @@ use tauri::Manager;
 use tokio::sync::watch;
 
 use crate::bridge::spawn_background_pipeline;
+use crate::shortcut::setup_shortcuts;
 use crate::state::{resolve_app_data_dir, AppState};
 use crate::tray::setup_tray;
 
@@ -74,6 +76,7 @@ pub fn run() {
             if let Err(err) = setup_tray(&handle) {
                 eprintln!("warning: failed to initialize system tray icon: {err}");
             }
+            setup_shortcuts(&handle);
             spawn_background_pipeline(handle, shutdown_rx);
             Ok(())
         })

@@ -144,10 +144,13 @@ test.describe('Kotoha UI E2E', () => {
     await expect(page.getByTestId('subtitle-overlay')).toHaveClass(/is-frameless/);
     await expect(page.getByTestId('mode-switcher')).toHaveCount(0);
     await expect(page.getByTestId('mode-settings-btn')).toHaveCount(0);
-    await expect(page.getByTestId('overlay-drag-bar')).toHaveCount(0);
+    await expect(page.getByTestId('overlay-unlock-hint')).toHaveCount(0);
+    await expect(page.getByTestId('subtitle-overlay').getByRole('button')).toHaveCount(0);
 
-    // Real ?window=overlay initializes with empty subtitles (no dummy demo subtitles)
-    await expect(page.getByTestId('overlay-empty-state')).toBeVisible();
+    // Real ?window=overlay initializes with empty subtitles (no dummy demo subtitles) and shows
+    // no placeholder text over the game.
+    await expect(page.getByTestId('subtitle-list')).toBeEmpty();
+    await expect(page.getByTestId('overlay-empty-state')).toHaveCount(0);
     await expect(page.getByTestId('subtitle-entry-101')).toHaveCount(0);
 
     const bodyBg = await page.evaluate(() => {

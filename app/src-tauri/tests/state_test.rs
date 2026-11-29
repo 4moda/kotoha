@@ -161,6 +161,7 @@ async fn app_state_persists_sanitized_provider_secrets_glossary_overlay_and_wiza
             locked: Some(false),
             font_size_px: Some(22),
             background_opacity: Some(0.9),
+            ..OverlayStyleUpdateInput::default()
         })
         .await
         .expect("update_overlay_style should succeed");
@@ -845,4 +846,73 @@ fn custom_plugin_dir_must_be_an_existing_absolute_directory_and_is_canonicalized
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn overlay_typography_updates_persist_and_out_of_range_values_are_rejected() {
+    use kotoha_setup::OverlayFontFamily;
+
+    let data_dir = unique_temp_dir("kotoha_tauri_overlay_typography");
+    let state = new_state(&data_dir).expect("AppState::new");
+
+    let defaults = state.snapshot().await.overlay_options;
+    assert!(defaults.show_speaker_name);
+    assert_eq!(defaults.font_family, OverlayFontFamily::SansSerif);
+    assert_eq!(defaults.fade_out_seconds, 8);
+
+    let updated = state
+        .update_overlay_style(OverlayStyleUpdateInput {
+            show_speaker_name: Some(false),
+            font_family: Some(OverlayFontFamily::Rounded),
+            font_weight: Some(800),
+            line_height: Some(1.8),
+            outline_px: Some(4),
+            fade_out_seconds: Some(20),
+            background_opacity: Some(0.0),
+            ..OverlayStyleUpdateInput::default()
+        })
+        .await
+        .expect("valid overlay typography update");
+    assert!(!updated.show_speaker_name);
+    assert_eq!(updated.font_family, OverlayFontFamily::Rounded);
+    assert_eq!(updated.font_weight, 800);
+    assert!((updated.line_height - 1.8).abs() < 1e-6);
+    assert_eq!(updated.outline_px, 4);
+    assert_eq!(updated.fade_out_seconds, 20);
+    assert!(updated.background_opacity.abs() < 1e-6);
+
+    // Out-of-range values are refused by the settings store and leave the state unchanged.
+    for bad in [
+        OverlayStyleUpdateInput {
+            font_weight: Some(950),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            line_height: Some(3.0),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            outline_px: Some(9),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            fade_out_seconds: Some(301),
+            ..OverlayStyleUpdateInput::default()
+        },
+        OverlayStyleUpdateInput {
+            max_lines: Some(0),
+            ..OverlayStyleUpdateInput::default()
+        },
+    ] {
+        assert!(state.update_overlay_style(bad).await.is_err());
+    }
+    assert_eq!(state.snapshot().await.overlay_options, updated);
+
+    let reloaded = new_state(&data_dir).expect("AppState reload");
+    assert_eq!(reloaded.snapshot().await.overlay_options, updated);
+
+    let json = serde_json::to_value(&updated).expect("serialize overlay options");
+    assert_eq!(json["font_family"], "rounded");
+
+    let _ = fs::remove_dir_all(&data_dir);
 }

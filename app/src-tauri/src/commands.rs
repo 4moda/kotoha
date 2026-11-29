@@ -315,6 +315,16 @@ pub async fn apply_overlay_lock(
     Ok(updated)
 }
 
+/// Flips the overlay lock (click-through) state. Shared by the tray menu and the global
+/// shortcut, so the overlay itself never needs a button.
+pub async fn toggle_overlay_lock(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+) -> Result<OverlayDisplayOptionsDto, String> {
+    let next_locked = !state.snapshot().await.overlay_options.locked;
+    apply_overlay_lock(app, state, next_locked).await
+}
+
 /// Helper shared between the Tauri command and system tray menu for toggling overlay visibility.
 pub async fn apply_overlay_visibility(
     app: &AppHandle,

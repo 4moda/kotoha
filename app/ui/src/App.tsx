@@ -74,14 +74,26 @@ function resolveWindowKind(): WindowKind {
   return param === 'overlay' ? 'overlay' : 'settings';
 }
 
+/** Subtitles kept in memory; the overlay renders at most `max_lines` of them anyway. */
+const MAX_RETAINED_SUBTITLES = 50;
+
 function upsertSubtitle(entries: SubtitleEntry[], incoming: SubtitleEntry): SubtitleEntry[] {
   const idx = entries.findIndex((item) => item.utterance_id === incoming.utterance_id);
   if (idx === -1) {
-    return [...entries, incoming];
+    return [...entries, incoming].slice(-MAX_RETAINED_SUBTITLES);
   }
   const next = [...entries];
   next[idx] = incoming;
   return next;
+}
+
+/** Moves the frameless overlay window with the mouse while it is unlocked. */
+function startOverlayWindowDrag(): void {
+  void import('@tauri-apps/api/window')
+    .then(({ getCurrentWindow }) => getCurrentWindow().startDragging())
+    .catch(() => {
+      // The window simply stays where it is.
+    });
 }
 
 function formatErrorMessage(error: unknown, fallback: string): string {
@@ -481,21 +493,6 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
     return `Mock Translator (${provider.prefix})`;
   }, [modelCatalog, provider]);
 
-  const handleToggleLock = () => {
-    const nextLocked = !overlayOptions.locked;
-    setOverlayOptions((prev) => ({ ...prev, locked: nextLocked }));
-    void bridge
-      .setOverlayLocked(nextLocked)
-      .then((updated) => {
-        if (!isMountedRef.current) return;
-        setOverlayOptions(updated);
-        setStatusError(null);
-      })
-      .catch((error: unknown) => {
-        reportIpcError(error, 'オーバーレイのロック切り替えに失敗しました。');
-      });
-  };
-
   const handleUpdateLanguages = (nextSrc: string, nextTgt: string) => {
     setSrcLang(nextSrc);
     setTgtLang(nextTgt);
@@ -521,7 +518,9 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
   const handleUpdateOverlayOptions = (nextOptions: OverlayDisplayOptions) => {
     const isDiscreteToggle =
       nextOptions.locked !== overlayOptions.locked ||
-      nextOptions.show_source_text !== overlayOptions.show_source_text;
+      nextOptions.show_source_text !== overlayOptions.show_source_text ||
+      nextOptions.show_speaker_name !== overlayOptions.show_speaker_name ||
+      nextOptions.font_family !== overlayOptions.font_family;
 
     setOverlayOptions(nextOptions);
     if (overlayStyleDebounceTimerRef.current !== null) {
@@ -685,6 +684,7 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
           entries={subtitles}
           options={overlayOptions}
           frameless={true}
+          onStartDrag={bridge.isTauri ? startOverlayWindowDrag : undefined}
         />
       </main>
     );
@@ -803,11 +803,7 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
               Simulated Game / Voice Chat Surface (Tauri v2 Overlay Preview —{' '}
               {bridge.isTauri ? 'Tauri IPC Connected' : 'Browser Preview Mode'})
             </div>
-            <SubtitleOverlay
-              entries={subtitles}
-              options={overlayOptions}
-              onToggleLock={handleToggleLock}
-            />
+            <SubtitleOverlay entries={subtitles} options={overlayOptions} />
           </div>
         )}
 

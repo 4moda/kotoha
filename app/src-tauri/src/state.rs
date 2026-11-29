@@ -17,8 +17,8 @@ use kotoha_core::infrastructure::{MockTranslator, TomlGlossaryRepository};
 use kotoha_protocol::resolve_endpoint;
 use kotoha_setup::{
     cleanup_stale_part_files, discover_mumble_plugin_dirs, plugin_filename, AppSettings,
-    DownloadPhase, DownloadProgress, FileSettingsStore, MumblePluginDirKind, OverlayStyleSettings,
-    PluginInstallOutcome, TargetPlatform, LEGACY_SECRETS_LOCKED_MESSAGE,
+    DownloadPhase, DownloadProgress, FileSettingsStore, MumblePluginDirKind, OverlayFontFamily,
+    OverlayStyleSettings, PluginInstallOutcome, TargetPlatform, LEGACY_SECRETS_LOCKED_MESSAGE,
 };
 use kotoha_translate_http::HttpTranslatorFactory;
 use kotoha_translate_local::LocalNmtTranslatorFactory;
@@ -152,16 +152,29 @@ impl ConnectionStatusDto {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(rename = "OverlayDisplayOptions")]
 pub struct OverlayDisplayOptionsDto {
-    /// Maximum visible subtitle cards/lines.
+    /// Maximum rendered subtitle text lines (`1..=20`); the subtitle region is fixed to this
+    /// many lines.
     pub max_lines: u8,
-    /// Whether to show original source text under translated text.
+    /// Whether to show original source text above the translated text.
     pub show_source_text: bool,
+    /// Whether to prefix each utterance with the speaker name (in the speaker colour).
+    pub show_speaker_name: bool,
     /// Whether the overlay window ignores cursor events (click-through).
     pub locked: bool,
-    /// Subtitle font size in pixels.
+    /// Subtitle font size in pixels (`10..=72`).
     pub font_size_px: u16,
-    /// Overlay background opacity in `0.1..=1.0`.
+    /// Subtitle font family preset.
+    pub font_family: OverlayFontFamily,
+    /// Subtitle font weight (`100..=900`, multiples of 100).
+    pub font_weight: u16,
+    /// Line height as a multiple of the font size (`1.0..=2.5`).
+    pub line_height: f32,
+    /// Text outline width in pixels (`0..=6`, `0` = drop shadow only).
+    pub outline_px: u8,
+    /// Overlay background opacity in `0.0..=1.0`.
     pub background_opacity: f32,
+    /// Seconds without new speech before subtitles fade out (`0..=300`, `0` = never).
+    pub fade_out_seconds: u16,
 }
 
 impl From<&OverlayStyleSettings> for OverlayDisplayOptionsDto {
@@ -169,9 +182,15 @@ impl From<&OverlayStyleSettings> for OverlayDisplayOptionsDto {
         Self {
             max_lines: value.max_lines,
             show_source_text: value.show_source_text,
+            show_speaker_name: value.show_speaker_name,
             locked: value.locked,
             font_size_px: value.font_size_px,
+            font_family: value.font_family,
+            font_weight: value.font_weight,
+            line_height: value.line_height,
+            outline_px: value.outline_px,
             background_opacity: value.opacity,
+            fade_out_seconds: value.fade_out_seconds,
         }
     }
 }
@@ -180,16 +199,28 @@ impl From<&OverlayStyleSettings> for OverlayDisplayOptionsDto {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct OverlayStyleUpdateInput {
-    /// Updated maximum visible lines.
+    /// Updated maximum rendered lines.
     pub max_lines: Option<u8>,
     /// Updated source-text visibility flag.
     pub show_source_text: Option<bool>,
+    /// Updated speaker-name visibility flag.
+    pub show_speaker_name: Option<bool>,
     /// Updated click-through lock state.
     pub locked: Option<bool>,
     /// Updated font size in pixels.
     pub font_size_px: Option<u16>,
+    /// Updated font family preset.
+    pub font_family: Option<OverlayFontFamily>,
+    /// Updated font weight.
+    pub font_weight: Option<u16>,
+    /// Updated line height multiple.
+    pub line_height: Option<f32>,
+    /// Updated text outline width in pixels.
+    pub outline_px: Option<u8>,
     /// Updated background opacity.
     pub background_opacity: Option<f32>,
+    /// Updated auto-fade delay in seconds.
+    pub fade_out_seconds: Option<u16>,
 }
 
 /// Glossary profile summary exported to TypeScript as `GlossaryProfileSummary`.
@@ -712,6 +743,24 @@ impl AppState {
         }
         if let Some(background_opacity) = style.background_opacity {
             next.overlay.opacity = background_opacity;
+        }
+        if let Some(show_speaker_name) = style.show_speaker_name {
+            next.overlay.show_speaker_name = show_speaker_name;
+        }
+        if let Some(font_family) = style.font_family {
+            next.overlay.font_family = font_family;
+        }
+        if let Some(font_weight) = style.font_weight {
+            next.overlay.font_weight = font_weight;
+        }
+        if let Some(line_height) = style.line_height {
+            next.overlay.line_height = line_height;
+        }
+        if let Some(outline_px) = style.outline_px {
+            next.overlay.outline_px = outline_px;
+        }
+        if let Some(fade_out_seconds) = style.fade_out_seconds {
+            next.overlay.fade_out_seconds = fade_out_seconds;
         }
 
         self.persist_settings_async(next.clone()).await?;

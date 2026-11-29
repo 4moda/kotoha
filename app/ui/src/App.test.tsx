@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { createMockBridge, resetDefaultMockBridgeForTesting } from './services/tauriBridge';
@@ -114,24 +114,23 @@ describe('App', () => {
       await Promise.resolve();
     });
 
-    // Toggle overlay lock directly on overlay and verify in settings
-    expect(screen.getByTestId('overlay-lock-indicator')).toHaveTextContent(
-      'Click-Through Locked',
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Unlock Position' }));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(screen.getByTestId('overlay-lock-indicator')).toHaveTextContent(
-      'Position Unlocked',
-    );
+    // The overlay itself has no buttons: locking happens from settings / tray / shortcut.
+    const overlay = screen.getByTestId('subtitle-overlay');
+    expect(within(overlay).queryAllByRole('button')).toHaveLength(0);
+    expect(overlay).toHaveClass('is-locked');
 
-    // Switch to settings, update provider to NLLB CUDA, debounce rapid slider changes, then switch to Mock
+    // Switch to settings, unlock, update provider to NLLB CUDA, debounce rapid slider changes, then switch to Mock
     fireEvent.click(screen.getByTestId('mode-settings-btn'));
     const lockCheckbox = screen.getByLabelText(
       /Lock overlay for mouse click-through/i,
     ) as HTMLInputElement;
+    expect(lockCheckbox.checked).toBe(true);
+    fireEvent.click(lockCheckbox);
+    await act(async () => {
+      await Promise.resolve();
+    });
     expect(lockCheckbox.checked).toBe(false);
+    const styleCallsAfterUnlock = styleSpy.mock.calls.length;
 
     fireEvent.change(screen.getByTestId('local-model-select'), {
       target: { value: 'nllb-200-1.3b-fp16' },
@@ -156,7 +155,7 @@ describe('App', () => {
     const fontSlider = screen.getByLabelText(/Font Size/i);
     fireEvent.change(fontSlider, { target: { value: '20' } });
     fireEvent.change(fontSlider, { target: { value: '24' } });
-    expect(styleSpy).not.toHaveBeenCalled();
+    expect(styleSpy).toHaveBeenCalledTimes(styleCallsAfterUnlock);
 
     // Ensure returned GlossarySettingsState from backend is reconciled into UI state
     glossarySpy.mockResolvedValueOnce({
@@ -180,7 +179,7 @@ describe('App', () => {
       await Promise.resolve();
     });
     expect(glossarySpy).toHaveBeenCalledTimes(1);
-    expect(styleSpy).toHaveBeenCalledTimes(1);
+    expect(styleSpy).toHaveBeenCalledTimes(styleCallsAfterUnlock + 1);
     expect(screen.getByTestId('hotwords-score-label')).toHaveTextContent('2.5');
 
     // Text input on provider config is debounced
@@ -226,7 +225,7 @@ describe('App', () => {
 
     render(<App bridge={bridge} />);
     // Immediately on first render before hydration completes, ?window=overlay must NOT flash dummy subtitles
-    expect(screen.getByTestId('overlay-empty-state')).toBeInTheDocument();
+    expect(screen.getByTestId('subtitle-list')).toBeEmptyDOMElement();
     expect(screen.queryByTestId('subtitle-entry-101')).not.toBeInTheDocument();
 
     await act(async () => {
@@ -234,14 +233,16 @@ describe('App', () => {
     });
 
     // Even after mock bridge hydration resolves, ?window=overlay stays clean until real subtitles arrive
-    expect(screen.getByTestId('overlay-empty-state')).toBeInTheDocument();
+    // (and shows no placeholder text over the game).
+    expect(screen.getByTestId('subtitle-list')).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('overlay-empty-state')).not.toBeInTheDocument();
     expect(screen.queryByTestId('subtitle-entry-101')).not.toBeInTheDocument();
 
     expect(screen.getByTestId('pure-overlay-window')).toBeInTheDocument();
     expect(screen.getByTestId('subtitle-overlay')).toHaveClass('is-frameless');
     expect(screen.queryByTestId('mode-switcher')).not.toBeInTheDocument();
     expect(screen.queryByTestId('mode-settings-btn')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('overlay-drag-bar')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('overlay-unlock-hint')).not.toBeInTheDocument();
     expect(document.body).toHaveClass('overlay-window-root');
 
     // Live style updates emitted from settings window immediately update overlay styles
@@ -258,15 +259,15 @@ describe('App', () => {
     expect(overlayEl.style.getPropertyValue('--subtitle-font-size')).toBe('24px');
     expect(overlayEl.style.getPropertyValue('--overlay-opacity')).toBe('0.6');
 
-    // Unlocking via backend event reveals the drag handle with data-tauri-drag-region
+    // Unlocking via backend event (tray / shortcut) makes the whole overlay a drag region
     act(() => {
       bridge.emitOverlayLockChanged(false);
     });
     await waitFor(() => {
-      expect(screen.getByTestId('overlay-drag-bar')).toHaveAttribute(
-        'data-tauri-drag-region',
-      );
+      expect(screen.getByTestId('subtitle-overlay')).toHaveAttribute('data-tauri-drag-region');
     });
+    expect(screen.getByTestId('overlay-unlock-hint')).toBeInTheDocument();
+    expect(within(screen.getByTestId('subtitle-overlay')).queryAllByRole('button')).toHaveLength(0);
   });
   it('flushes the debounced provider sync before storing a secret and never renders the value', async () => {
     const bridge = createMockBridge({ wizard_completed: true });

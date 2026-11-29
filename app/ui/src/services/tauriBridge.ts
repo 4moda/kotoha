@@ -86,12 +86,19 @@ export const DEFAULT_GLOSSARY_PROFILES: GlossaryProfileSummary[] = [
   },
 ];
 
+/** Browser-preview defaults; mirrors `OverlayStyleSettings::default()` in Rust. */
 export const DEFAULT_OVERLAY_OPTIONS: OverlayDisplayOptions = {
   max_lines: 4,
   show_source_text: true,
+  show_speaker_name: true,
   locked: true,
-  font_size_px: 18,
-  background_opacity: 0.78,
+  font_size_px: 20,
+  font_family: 'sans_serif',
+  font_weight: 600,
+  line_height: 1.4,
+  outline_px: 2,
+  background_opacity: 0.82,
+  fade_out_seconds: 8,
 };
 
 export interface GlossaryUpdateInput {

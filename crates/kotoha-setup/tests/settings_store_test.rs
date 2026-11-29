@@ -13,7 +13,9 @@ use kotoha_core::domain::{
 };
 use kotoha_core::infrastructure::InMemorySecretStore;
 use kotoha_setup::{
-    AppSettings, FileSettingsStore, OverlayStyleSettings, SetupError, SETTINGS_FILENAME,
+    AppSettings, FileSettingsStore, OverlayFontFamily, OverlayStyleSettings, SetupError,
+    DEFAULT_OVERLAY_FONT_WEIGHT, DEFAULT_OVERLAY_LINE_HEIGHT, DEFAULT_OVERLAY_OUTLINE_PX,
+    SETTINGS_FILENAME,
 };
 
 fn settings_with(provider: TranslationProviderConfig) -> AppSettings {
@@ -33,6 +35,11 @@ fn settings_with(provider: TranslationProviderConfig) -> AppSettings {
             max_lines: 6,
             show_source_text: true,
             fade_out_seconds: 15,
+            show_speaker_name: false,
+            font_family: OverlayFontFamily::Serif,
+            font_weight: 700,
+            line_height: 1.6,
+            outline_px: 3,
             locked: false,
             position_x: 120,
             position_y: 440,
@@ -718,4 +725,89 @@ fn over_long_legacy_values_are_not_migrated_and_the_file_is_kept() {
     assert!(!fs::read_to_string(store.path()).unwrap().contains("TTTT"));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_typography_and_fade_settings_are_validated() {
+    let valid = |patch: fn(&mut OverlayStyleSettings)| {
+        let mut overlay = OverlayStyleSettings::default();
+        patch(&mut overlay);
+        overlay.validate().is_ok()
+    };
+
+    assert!(valid(|_| {}));
+    // Fully transparent background is allowed (the text outline keeps subtitles readable).
+    assert!(valid(|o| o.opacity = 0.0));
+    assert!(valid(|o| o.opacity = 1.0));
+    assert!(!valid(|o| o.opacity = 1.01));
+    assert!(!valid(|o| o.opacity = -0.1));
+
+    assert!(valid(|o| o.font_weight = 100));
+    assert!(valid(|o| o.font_weight = 900));
+    assert!(!valid(|o| o.font_weight = 0));
+    assert!(!valid(|o| o.font_weight = 1000));
+    assert!(!valid(|o| o.font_weight = 650));
+
+    assert!(valid(|o| o.line_height = 1.0));
+    assert!(valid(|o| o.line_height = 2.5));
+    assert!(!valid(|o| o.line_height = 0.9));
+    assert!(!valid(|o| o.line_height = 2.6));
+    assert!(!valid(|o| o.line_height = f32::NAN));
+    assert!(!valid(|o| o.line_height = f32::INFINITY));
+
+    assert!(valid(|o| o.outline_px = 0));
+    assert!(valid(|o| o.outline_px = 6));
+    assert!(!valid(|o| o.outline_px = 7));
+
+    assert!(valid(|o| o.fade_out_seconds = 0));
+    assert!(valid(|o| o.fade_out_seconds = 300));
+    assert!(!valid(|o| o.fade_out_seconds = 301));
+
+    assert!(valid(|o| o.max_lines = 1));
+    assert!(valid(|o| o.max_lines = 20));
+    assert!(!valid(|o| o.max_lines = 0));
+    assert!(!valid(|o| o.max_lines = 21));
+}
+
+#[test]
+fn overlay_settings_written_before_typography_options_load_with_defaults() {
+    let root = unique_temp_dir("kotoha_settings_overlay_defaults");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let store = FileSettingsStore::in_dir(&root);
+
+    let mut older = serde_json::to_value(AppSettings::default()).unwrap();
+    let overlay = older["overlay"].as_object_mut().unwrap();
+    for key in [
+        "show_speaker_name",
+        "font_family",
+        "font_weight",
+        "line_height",
+        "outline_px",
+    ] {
+        overlay.remove(key);
+    }
+    fs::write(store.path(), older.to_string()).unwrap();
+
+    let loaded = store.load(&InMemorySecretStore::new()).unwrap();
+    assert!(loaded.overlay.show_speaker_name);
+    assert_eq!(loaded.overlay.font_family, OverlayFontFamily::SansSerif);
+    assert_eq!(loaded.overlay.font_weight, DEFAULT_OVERLAY_FONT_WEIGHT);
+    assert!((loaded.overlay.line_height - DEFAULT_OVERLAY_LINE_HEIGHT).abs() < f32::EPSILON);
+    assert_eq!(loaded.overlay.outline_px, DEFAULT_OVERLAY_OUTLINE_PX);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn overlay_font_family_uses_snake_case_presets_and_rejects_free_text() {
+    let mut value = serde_json::to_value(AppSettings::default()).unwrap();
+    assert_eq!(value["overlay"]["font_family"], "sans_serif");
+
+    value["overlay"]["font_family"] = serde_json::json!("monospace");
+    let parsed: AppSettings = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(parsed.overlay.font_family, OverlayFontFamily::Monospace);
+
+    value["overlay"]["font_family"] = serde_json::json!("Comic Sans; color: red");
+    assert!(serde_json::from_value::<AppSettings>(value).is_err());
 }

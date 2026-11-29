@@ -14,9 +14,15 @@ import { TranslationSettings } from './TranslationSettings';
 const defaultOverlayOptions: OverlayDisplayOptions = {
   max_lines: 4,
   show_source_text: true,
+  show_speaker_name: true,
   locked: true,
   font_size_px: 18,
+  font_family: 'sans_serif',
+  font_weight: 600,
+  line_height: 1.4,
+  outline_px: 2,
   background_opacity: 0.78,
+  fade_out_seconds: 8,
 };
 
 const defaultGlossarySettings: GlossarySettingsState = {
@@ -278,7 +284,7 @@ describe('TranslationSettings', () => {
     expect(onChangeLanguages).toHaveBeenLastCalledWith('en', 'zh');
 
     fireEvent.click(
-      screen.getByLabelText(/Show original source text beneath translated subtitle/i),
+      screen.getByLabelText(/Show original source text above translated subtitle/i),
     );
     expect(onChangeOverlayOptions).toHaveBeenLastCalledWith({
       ...defaultOverlayOptions,
@@ -290,6 +296,53 @@ describe('TranslationSettings', () => {
       ...defaultOverlayOptions,
       locked: false,
     });
+  });
+
+  it('exposes every overlay typography / layout setting and emits a full options object', () => {
+    const onChangeOverlayOptions = vi.fn();
+    render(
+      <TranslationSettings
+        modelCatalog={BUNDLED_MODEL_CATALOG}
+        srcLang="en"
+        tgtLang="ja"
+        provider={createDefaultProviderConfig('local_model')}
+        secrets={NO_SECRETS}
+        overlayOptions={defaultOverlayOptions}
+        glossarySettings={defaultGlossarySettings}
+        onChangeLanguages={vi.fn()}
+        onChangeProvider={vi.fn()}
+        onSetSecret={vi.fn()}
+        onClearSecret={vi.fn()}
+        onChangeOverlayOptions={onChangeOverlayOptions}
+        onChangeGlossarySettings={vi.fn()}
+      />,
+    );
+
+    const cases: Array<[string, string, Partial<OverlayDisplayOptions>]> = [
+      ['overlay-max-lines', '6', { max_lines: 6 }],
+      ['overlay-font-size', '30', { font_size_px: 30 }],
+      ['overlay-font-family', 'serif', { font_family: 'serif' }],
+      ['overlay-font-weight', '800', { font_weight: 800 }],
+      ['overlay-line-height', '1.75', { line_height: 1.75 }],
+      ['overlay-outline', '4', { outline_px: 4 }],
+      ['overlay-background-opacity', '0', { background_opacity: 0 }],
+      ['overlay-fade-out-seconds', '15', { fade_out_seconds: 15 }],
+    ];
+    for (const [testId, value, patch] of cases) {
+      fireEvent.change(screen.getByTestId(testId), { target: { value } });
+      expect(onChangeOverlayOptions).toHaveBeenLastCalledWith({
+        ...defaultOverlayOptions,
+        ...patch,
+      });
+    }
+
+    fireEvent.click(screen.getByLabelText(/Show speaker name/i));
+    expect(onChangeOverlayOptions).toHaveBeenLastCalledWith({
+      ...defaultOverlayOptions,
+      show_speaker_name: false,
+    });
+
+    expect(screen.getByTestId('overlay-lock-shortcut-hint')).toHaveTextContent('Ctrl+Alt+L');
   });
 
   it('renders TOML glossary profiles, toggles enabled profiles, and adjusts hotwords_score', () => {
