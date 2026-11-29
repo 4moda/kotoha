@@ -850,7 +850,8 @@ impl TranslationProviderConfig {
     ///
     /// The OpenAI-compatible API key is bound to the origin (`scheme://host[:port]`) of
     /// `base_url`: it is cleared unless `previous` was an OpenAI-compatible config with the same
-    /// origin, so the key has to be re-entered after pointing the provider at a new host.
+    /// origin, so the key has to be re-entered after pointing the provider at a new host. The
+    /// recorded origin binding (`translation.openai_compatible.api_key_origin`) goes with it.
     #[must_use]
     pub fn secrets_invalidated_by_change_from(&self, previous: &Self) -> Vec<SecretRef> {
         let Self::OpenAiCompatible { base_url, .. } = self else {
@@ -865,7 +866,10 @@ impl TranslationProviderConfig {
         if same_origin {
             Vec::new()
         } else {
-            vec![SecretRef::openai_api_key()]
+            vec![
+                SecretRef::openai_api_key(),
+                SecretRef::openai_api_key_origin(),
+            ]
         }
     }
 }

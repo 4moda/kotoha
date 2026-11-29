@@ -3,6 +3,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,6 +21,7 @@ use kotoha_core::domain::{
     TranslationProviderConfig, UtteranceId,
 };
 use kotoha_setup::{DownloadPhase, DownloadProgress, PluginInstallOutcome};
+use support::{new_state, store_on, FakeKeychain};
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -38,7 +41,7 @@ async fn app_state_serializes_runtime_snapshot_matching_tauri_bridge_ts() {
     )
     .unwrap();
 
-    let state = AppState::new(&data_dir).expect("AppState::new should succeed");
+    let state = new_state(&data_dir).expect("AppState::new should succeed");
     let snapshot = state.snapshot().await;
     let json = serde_json::to_value(&snapshot).expect("snapshot should serialize");
 
@@ -94,7 +97,9 @@ async fn app_state_persists_sanitized_provider_secrets_glossary_overlay_and_wiza
     )
     .unwrap();
 
-    let state = AppState::new(&data_dir).expect("AppState::new should succeed");
+    let keychain = FakeKeychain::new();
+    let state = AppState::with_secret_store(&data_dir, store_on(&keychain))
+        .expect("AppState::new should succeed");
 
     // 1. Switch provider to DeepL and store the key through the write-only command path;
     //    the snapshot only exposes booleans and the settings file never contains the key.
@@ -197,8 +202,12 @@ async fn app_state_persists_sanitized_provider_secrets_glossary_overlay_and_wiza
         .await
         .expect("LocalModel config should persist even before model download");
 
-    let reloaded = AppState::new(&data_dir).expect("AppState reload should succeed");
+    let reloaded = AppState::with_secret_store(&data_dir, store_on(&keychain))
+        .expect("AppState reload should succeed");
     let reloaded_snap = reloaded.snapshot().await;
+    // The DeepL key was written to the (fake) OS keychain and survives the restart.
+    assert!(reloaded_snap.secrets.deepl_api_key);
+    assert!(reloaded.secrets_persistent());
     assert!(reloaded_snap.wizard_completed);
     assert!(!reloaded_snap.overlay_options.locked);
     assert_eq!(reloaded_snap.overlay_options.max_lines, 5);
@@ -405,7 +414,7 @@ async fn non_ascii_glossary_profile_names_receive_distinct_deterministic_ids_and
     )
     .unwrap();
 
-    let state = AppState::new(&data_dir).expect("AppState::new with whitespace glossary_dir");
+    let state = new_state(&data_dir).expect("AppState::new with whitespace glossary_dir");
     let snap = state.snapshot().await;
     assert_eq!(snap.glossary.profiles.len(), 3);
 
@@ -455,7 +464,7 @@ async fn non_ascii_glossary_profile_names_receive_distinct_deterministic_ids_and
         .is_none());
 
     // Deterministic across reloads
-    let reloaded = AppState::new(&data_dir).expect("reload should succeed");
+    let reloaded = new_state(&data_dir).expect("reload should succeed");
     let reloaded_snap = reloaded.snapshot().await;
     let general_reloaded = reloaded_snap
         .glossary
@@ -484,7 +493,7 @@ async fn same_name_glossary_profiles_with_different_pairs_get_distinct_ids_and_f
     )
     .unwrap();
 
-    let state = AppState::new(&data_dir).expect("same name with different pairs must load");
+    let state = new_state(&data_dir).expect("same name with different pairs must load");
     let snap = state.snapshot().await;
     let profiles: Vec<_> = snap
         .glossary
@@ -514,7 +523,7 @@ fn openai_config(base_url: &str) -> TranslationProviderConfig {
 #[tokio::test]
 async fn provider_secrets_are_write_only_scoped_to_the_active_provider_and_host_bound() {
     let data_dir = unique_temp_dir("kotoha_tauri_secrets");
-    let state = AppState::new(&data_dir).expect("AppState::new");
+    let state = new_state(&data_dir).expect("AppState::new");
 
     // A secret that does not belong to the active provider is rejected (default: local model).
     let err = state
@@ -640,7 +649,7 @@ async fn provider_secrets_are_write_only_scoped_to_the_active_provider_and_host_
         !err.contains("CAP-C"),
         "error must not contain the GAS capability id"
     );
-    assert!(state.secret_status().gas_endpoint_url);
+    assert!(state.secret_status().await.gas_endpoint_url);
 
     let status = state
         .clear_provider_secret(ProviderSecretKind::GasEndpointUrl)
@@ -684,7 +693,7 @@ async fn legacy_settings_file_with_plaintext_gas_url_loads_and_is_rewritten() {
     )
     .unwrap();
 
-    let state = AppState::new(&data_dir).expect("legacy settings must load");
+    let state = new_state(&data_dir).expect("legacy settings must load");
     let snap = state.snapshot().await;
     assert_eq!(
         snap.provider,
@@ -703,7 +712,7 @@ async fn legacy_settings_file_with_plaintext_gas_url_loads_and_is_rewritten() {
 async fn unbuildable_provider_is_reported_as_translator_error_without_secrets() {
     let data_dir = unique_temp_dir("kotoha_tauri_status");
     // Default provider is the local model, which is not downloaded in a fresh data dir.
-    let state = AppState::new(&data_dir).unwrap();
+    let state = new_state(&data_dir).unwrap();
     let json = serde_json::to_value(state.snapshot().await).unwrap();
     assert_eq!(json["translator_status"]["state"], "error");
     let reason = json["translator_status"]["reason"].as_str().unwrap();
@@ -737,7 +746,7 @@ async fn corrupt_settings_file_is_backed_up_and_startup_uses_defaults_with_notic
     )
     .unwrap();
 
-    let state = AppState::new(&data_dir).expect("corrupt settings must not abort startup");
+    let state = new_state(&data_dir).expect("corrupt settings must not abort startup");
     let json = serde_json::to_value(state.snapshot().await).unwrap();
     assert_eq!(json["src_lang"], "en");
     assert!(json["settings_notice"]
@@ -755,7 +764,7 @@ async fn corrupt_settings_file_is_backed_up_and_startup_uses_defaults_with_notic
 #[tokio::test]
 async fn language_pair_changes_are_published_to_the_pipeline_bridge() {
     let data_dir = unique_temp_dir("kotoha_tauri_lang");
-    let state = AppState::new(&data_dir).unwrap();
+    let state = new_state(&data_dir).unwrap();
     let mut rx = state.subscribe_language_pair();
     assert_eq!(rx.borrow_and_update().1.as_str(), "ja");
 
@@ -786,7 +795,7 @@ async fn unreadable_settings_file_blocks_saving_instead_of_overwriting() {
     let settings_path = data_dir.join("kotoha-settings.json");
     fs::create_dir_all(&settings_path).unwrap();
 
-    let state = AppState::new(&data_dir).expect("startup must still succeed");
+    let state = new_state(&data_dir).expect("startup must still succeed");
     let json = serde_json::to_value(state.snapshot().await).unwrap();
     assert!(json["settings_notice"].as_str().is_some());
 

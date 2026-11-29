@@ -266,7 +266,7 @@ pub async fn clear_provider_secret(
 /// Returns which provider secrets are configured (booleans only).
 #[tauri::command]
 pub async fn secret_status(state: State<'_, Arc<AppState>>) -> Result<SecretStatusDto, String> {
-    Ok(state.secret_status())
+    Ok(state.secret_status().await)
 }
 
 /// Updates enabled glossary profiles, `hotwords_score`, and optional custom glossary directory.

@@ -3,8 +3,9 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use kotoha_core::domain::{
-    ComputeDevice, CoreError, ProviderSecretKind, Secret, SecretRef, TranslationProviderConfig,
-    MAX_SECRET_REF_LEN, REDACTED,
+    all_persisted_secret_refs, openai_key_origin_matches, ComputeDevice, CoreError,
+    ProviderSecretKind, Secret, SecretRef, TranslationProviderConfig, MAX_SECRET_KEY_LEN,
+    MAX_SECRET_REF_LEN, MAX_SECRET_URL_LEN, REDACTED,
 };
 
 const SECRET_VALUE: &str = "sk-live-0123456789-SECRET";
@@ -193,7 +194,10 @@ fn provider_secret_kind_applies_only_to_its_own_provider() {
 
 #[test]
 fn openai_key_is_invalidated_unless_the_origin_is_unchanged() {
-    let key = vec![SecretRef::openai_api_key()];
+    let key = vec![
+        SecretRef::openai_api_key(),
+        SecretRef::openai_api_key_origin(),
+    ];
     let base = openai("https://api.openai.com/v1");
 
     // Same origin (path / case / credentials differences ignored): key survives.
@@ -274,6 +278,66 @@ fn unchanged_but_unparseable_base_url_keeps_the_key() {
     assert!(openai(same)
         .secrets_invalidated_by_change_from(&openai(same))
         .is_empty());
+}
+
+#[test]
+fn openai_key_origin_binding_matches_only_the_recorded_origin() {
+    let stored = Secret::new("https://api.openai.com");
+    assert!(openai_key_origin_matches(
+        Some(&stored),
+        "https://api.openai.com/v1"
+    ));
+    assert!(openai_key_origin_matches(
+        Some(&stored),
+        "https://API.openai.com/v2/"
+    ));
+    // Missing record, other origin or an unparseable URL: fail closed.
+    assert!(!openai_key_origin_matches(
+        None,
+        "https://api.openai.com/v1"
+    ));
+    for other in [
+        "https://evil.example/v1",
+        "http://api.openai.com/v1",
+        "https://api.openai.com:8443/v1",
+        "https://api.openai.com@evil.example/v1",
+        "not a url",
+    ] {
+        assert!(
+            !openai_key_origin_matches(Some(&stored), other),
+            "origin binding must not match a different or unparseable origin"
+        );
+    }
+}
+
+#[test]
+fn persisted_secret_refs_and_length_caps_are_fixed() {
+    let refs = all_persisted_secret_refs();
+    for kind in ProviderSecretKind::ALL {
+        assert!(refs.contains(&kind.secret_ref()));
+    }
+    assert!(refs.contains(&SecretRef::openai_api_key_origin()));
+    assert_eq!(refs.len(), ProviderSecretKind::ALL.len() + 1);
+    assert_eq!(
+        ProviderSecretKind::OpenAiApiKey.dependent_refs_to_clear(),
+        vec![SecretRef::openai_api_key_origin()]
+    );
+
+    assert_eq!(
+        ProviderSecretKind::GasEndpointUrl.max_len(),
+        MAX_SECRET_URL_LEN
+    );
+    for kind in [
+        ProviderSecretKind::OpenAiApiKey,
+        ProviderSecretKind::DeepLApiKey,
+        ProviderSecretKind::GoogleCloudApiKey,
+        ProviderSecretKind::GasBearerToken,
+    ] {
+        assert_eq!(kind.max_len(), MAX_SECRET_KEY_LEN);
+    }
+    // Windows Credential Manager holds at most 2560 bytes and the value is stored as UTF-16.
+    const { assert!(MAX_SECRET_KEY_LEN * 2 <= 2560) };
+    const { assert!(MAX_SECRET_URL_LEN <= MAX_SECRET_KEY_LEN) };
 }
 
 #[test]

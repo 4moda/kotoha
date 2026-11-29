@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kotoha_core::domain::{
-    ComputeDevice, GlossarySettings, LanguageCode, ProviderSecretKind, Secret, SecretWriter,
-    TranslationProviderConfig, DEFAULT_HOTWORDS_SCORE,
+    url_origin, ComputeDevice, GlossarySettings, LanguageCode, ProviderSecretKind, Secret,
+    SecretRef, SecretWriter, TranslationProviderConfig, DEFAULT_HOTWORDS_SCORE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -522,10 +522,32 @@ fn migrate_legacy_provider_secrets(
         if let Some(kind) = target {
             if !text.is_empty() && text != LEGACY_SECRET_SENTINEL {
                 secrets.set(&kind.secret_ref(), Secret::new(text))?;
+                if *kind == ProviderSecretKind::OpenAiApiKey {
+                    bind_openai_key_origin(provider, secrets)?;
+                }
             }
         }
     }
     Ok(migrated)
+}
+
+/// Records the origin of the legacy `base_url` next to a migrated OpenAI-compatible key, so the
+/// key keeps working for the host it was entered for. Without a parseable `base_url` no origin
+/// is recorded and the key is never sent (fail closed); any stale record is removed.
+fn bind_openai_key_origin(
+    provider: &serde_json::Map<String, serde_json::Value>,
+    secrets: &dyn SecretWriter,
+) -> Result<(), SetupError> {
+    let origin_ref = SecretRef::openai_api_key_origin();
+    match provider
+        .get("base_url")
+        .and_then(serde_json::Value::as_str)
+        .and_then(url_origin)
+    {
+        Some(origin) => secrets.set(&origin_ref, Secret::new(origin))?,
+        None => secrets.delete(&origin_ref)?,
+    }
+    Ok(())
 }
 
 fn default_lang(code: &str) -> LanguageCode {

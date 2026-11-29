@@ -25,4 +25,7 @@ pub use ports::{
     GlossaryRepository, Resampler, SecretStore, SecretWriter, SttEngine, SttStream, SubtitleSink,
     Translator, TranslatorFactory,
 };
-pub use secret::{ProviderSecretKind, Secret, SecretRef, MAX_SECRET_REF_LEN, REDACTED};
+pub use secret::{
+    all_persisted_secret_refs, openai_key_origin_matches, ProviderSecretKind, Secret, SecretRef,
+    MAX_SECRET_KEY_LEN, MAX_SECRET_REF_LEN, MAX_SECRET_URL_LEN, REDACTED,
+};

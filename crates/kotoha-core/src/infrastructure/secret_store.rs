@@ -1,7 +1,8 @@
-//! [`SecretStore`] adapters: in-memory (app runtime / tests) and environment-variable backed
+//! [`SecretStore`] adapters: in-memory (tests / fallback) and environment-variable backed
 //! (read-only; CLI / E2E).
 //!
-//! An OS keychain backed store is a planned follow-up; it will implement the same ports.
+//! The OS keychain backed store of the desktop app (`app/src-tauri/src/secrets.rs`) implements
+//! the same ports.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
