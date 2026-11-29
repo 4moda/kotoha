@@ -13,6 +13,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::domain::entities::TranslationProviderConfig;
 use crate::domain::error::CoreError;
@@ -195,7 +196,7 @@ impl fmt::Display for SecretRef {
 
 /// The closed set of secrets a translation provider can use. Exposed to the UI as a write-only
 /// command argument (`snake_case`); the UI never reads values back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderSecretKind {
     /// API key for OpenAI-compatible endpoints (optional for local servers).

@@ -3,9 +3,9 @@ import { SetupWizard } from './components/SetupWizard';
 import { SubtitleOverlay } from './components/SubtitleOverlay';
 import { TranslationSettings } from './components/TranslationSettings';
 import {
+  BUNDLED_MODEL_CATALOG,
   createDefaultProviderConfig,
   findModelProfile,
-  getDeterministicSpeakerColor,
 } from './data/modelCatalog';
 import {
   DEFAULT_GLOSSARY_PROFILES,
@@ -21,6 +21,7 @@ import type {
   DownloadProgressEvent,
   GlossarySettingsState,
   HostOsPlatform,
+  ModelProfile,
   OverlayDisplayOptions,
   ProviderSecretKind,
   SecretStatus,
@@ -38,9 +39,11 @@ export interface AppProps {
 
 const SETTINGS_DEBOUNCE_MS = 250;
 
+/** Browser demo script; `speaker_color` is static fixture data (Rust computes it in the app). */
 const DEMO_SEQUENCE: ReadonlyArray<{
   speaker_id: number;
   speaker_name: string;
+  speaker_color: string;
   interim: string;
   final: string;
   ja: string;
@@ -48,6 +51,7 @@ const DEMO_SEQUENCE: ReadonlyArray<{
   {
     speaker_id: 12,
     speaker_name: 'Alex',
+    speaker_color: '#38BDF8',
     interim: 'One enemy is...',
     final: 'One enemy is rotating through upper tunnel.',
     ja: '敵が1人アッパートンネルから回ってきている。',
@@ -55,6 +59,7 @@ const DEMO_SEQUENCE: ReadonlyArray<{
   {
     speaker_id: 27,
     speaker_name: 'Mina',
+    speaker_color: '#FBBF24',
     interim: 'Nice callout, I got...',
     final: 'Nice callout, I got your crossfire covered.',
     ja: 'ナイス報告、クロスファイアは任せて。',
@@ -117,6 +122,11 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
     glossary_dir: 'glossaries',
   });
   const [subtitles, setSubtitles] = useState<SubtitleEntry[]>(() => defaultPreviewSubtitles);
+  // Inside Tauri the catalog comes from the Rust snapshot; the bundled manifest is the same file
+  // and only seeds the browser demo until the mock bridge answers.
+  const [modelCatalog, setModelCatalog] = useState<readonly ModelProfile[]>(() =>
+    isTauriRuntime() ? [] : BUNDLED_MODEL_CATALOG,
+  );
   const [connection, setConnection] = useState<ConnectionStatus>({
     state: 'connected',
     source: 'mumble',
@@ -206,6 +216,7 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
         setOverlayOptions(state.overlay_options);
         setGlossarySettings(state.glossary);
         setConnection(state.connection);
+        setModelCatalog(state.model_catalog);
         setSubtitles(
           isPureOverlayWindow
             ? bridge.isTauri
@@ -452,8 +463,8 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
 
   const activeEngineSummary = useMemo(() => {
     if (provider.type === 'local_model') {
-      const profile = findModelProfile(provider.model_id);
-      return `${profile.display_name} · ${provider.device.toUpperCase()}`;
+      const profile = findModelProfile(modelCatalog, provider.model_id);
+      return `${profile?.display_name ?? provider.model_id} · ${provider.device.toUpperCase()}`;
     }
     if (provider.type === 'openai_compatible') {
       return `OpenAI-Compatible (${provider.model})`;
@@ -468,7 +479,7 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
       return 'GAS / Custom HTTP Proxy';
     }
     return `Mock Translator (${provider.prefix})`;
-  }, [provider]);
+  }, [modelCatalog, provider]);
 
   const handleToggleLock = () => {
     const nextLocked = !overlayOptions.locked;
@@ -606,7 +617,7 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
     const utteranceId = nextUtteranceRef.current;
     nextUtteranceRef.current += 1;
     const speakerKey = { source: 'mumble', user_id: item.speaker_id };
-    const speakerColor = getDeterministicSpeakerColor(speakerKey);
+    const speakerColor = item.speaker_color;
     const now = Date.now();
 
     setSubtitles((prev) => [
@@ -806,6 +817,7 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
             detectedMumblePaths={detectedMumblePaths}
             isFlatpakMumble={isFlatpakMumble}
             connection={connection}
+            modelCatalog={modelCatalog}
             selectedModelId={
               provider.type === 'local_model' ? provider.model_id : 'fugumt-en-ja-int8'
             }
@@ -823,6 +835,7 @@ export function App({ bridge: providedBridge }: AppProps = {}) {
             srcLang={srcLang}
             tgtLang={tgtLang}
             provider={provider}
+            modelCatalog={modelCatalog}
             secrets={secrets}
             translatorStatus={translatorStatus}
             settingsNotice={settingsNotice}

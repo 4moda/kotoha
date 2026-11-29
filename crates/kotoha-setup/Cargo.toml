@@ -18,3 +18,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[[bin]]
+name = "hash-model-files"
+path = "src/bin/hash_model_files.rs"

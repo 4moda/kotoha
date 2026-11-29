@@ -34,6 +34,10 @@ pub enum CoreError {
     #[error("unknown model profile: '{0}'")]
     UnknownModelProfile(String),
 
+    /// The model catalog manifest is malformed or violates a validation rule.
+    #[error("invalid model catalog: {0}")]
+    InvalidModelCatalog(String),
+
     /// Provider is not configured with required credentials or endpoints.
     #[error("provider not configured: {0}")]
     NotConfigured(String),
@@ -118,6 +122,7 @@ impl CoreError {
             Self::InvalidLanguageCode(_)
             | Self::Translation(_)
             | Self::UnknownModelProfile(_)
+            | Self::InvalidModelCatalog(_)
             | Self::NotConfigured(_)
             | Self::UnsupportedInPhase1(_)
             | Self::Glossary(_)
@@ -142,6 +147,7 @@ impl CoreError {
             Self::Stt(_) => "stt",
             Self::Translation(_) => "translation",
             Self::UnknownModelProfile(_) => "unknown_model_profile",
+            Self::InvalidModelCatalog(_) => "invalid_model_catalog",
             Self::NotConfigured(_) => "not_configured",
             Self::InvalidSecretRef(_) => "invalid_secret_ref",
             Self::SecretStore(_) => "secret_store",
@@ -165,9 +171,9 @@ impl CoreError {
                 "translation provider not configured"
             }
             Self::InvalidSecretRef(_) | Self::SecretStore(_) => "secret store error",
-            Self::UnknownModelProfile(_) | Self::UnsupportedInPhase1(_) => {
-                "translation provider unavailable"
-            }
+            Self::UnknownModelProfile(_)
+            | Self::InvalidModelCatalog(_)
+            | Self::UnsupportedInPhase1(_) => "translation provider unavailable",
             Self::InvalidLanguageCode(_) => "language pair not supported",
             Self::Glossary(_) => "glossary error",
             Self::InvalidAudio(_)

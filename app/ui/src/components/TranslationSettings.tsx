@@ -1,14 +1,15 @@
 import { useState } from 'react';
 import {
   COMPUTE_DEVICES,
-  MODEL_CATALOG,
   PROVIDER_METADATA,
   createDefaultProviderConfig,
   findModelProfile,
+  hasPendingHashes,
 } from '../data/modelCatalog';
 import type {
   ComputeDevice,
   GlossarySettingsState,
+  ModelProfile,
   OverlayDisplayOptions,
   ProviderSecretKind,
   SecretStatus,
@@ -21,6 +22,8 @@ export interface TranslationSettingsProps {
   srcLang: string;
   tgtLang: string;
   provider: TranslationProviderConfig;
+  /** Selectable local models (from the Rust snapshot's `model_catalog`). */
+  modelCatalog: readonly ModelProfile[];
   secrets: SecretStatus;
   /** `error` means a placeholder translator is active instead of the configured provider. */
   translatorStatus?: TranslatorStatus;
@@ -134,6 +137,7 @@ export function TranslationSettings({
   srcLang,
   tgtLang,
   provider,
+  modelCatalog,
   secrets,
   translatorStatus,
   settingsNotice,
@@ -169,7 +173,7 @@ export function TranslationSettings({
 
   const selectedModel =
     provider.type === 'local_model'
-      ? findModelProfile(provider.model_id)
+      ? findModelProfile(modelCatalog, provider.model_id)
       : undefined;
 
   return (
@@ -269,14 +273,15 @@ export function TranslationSettings({
                   data-testid="local-model-select"
                   value={provider.model_id}
                   onChange={(e) => {
-                    const nextProfile = findModelProfile(e.target.value);
+                    const nextProfile = findModelProfile(modelCatalog, e.target.value);
+                    if (!nextProfile) return;
                     onChangeProvider({
                       ...provider,
                       model_id: nextProfile.model_id,
                     });
                   }}
                 >
-                  {MODEL_CATALOG.map((profile) => (
+                  {modelCatalog.map((profile) => (
                     <option key={profile.model_id} value={profile.model_id}>
                       {profile.display_name} ({profile.size_mb} MB · {profile.license})
                     </option>
@@ -364,7 +369,20 @@ export function TranslationSettings({
                   <dt>Precision</dt>
                   <dd>{selectedModel.compute_type}</dd>
                 </div>
+                <div>
+                  <dt>SHA-256</dt>
+                  <dd data-testid="model-integrity-value">
+                    {hasPendingHashes(selectedModel)
+                      ? 'Pending release manifest'
+                      : `Pinned (${selectedModel.files.length} files)`}
+                  </dd>
+                </div>
               </dl>
+              {hasPendingHashes(selectedModel) && (
+                <p className="caution-notice" data-testid="pending-sha256-warning">
+                  このモデルの SHA-256 はまだ確定していません。検証できないため、既定ではダウンロード・読み込みを拒否します。
+                </p>
+              )}
               {selectedModel.license_caution === 'non_commercial' && (
                 <p className="caution-notice" data-testid="non-commercial-warning">
                   Non-Commercial Notice: {selectedModel.license} prohibits commercial use.

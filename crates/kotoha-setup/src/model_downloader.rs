@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use kotoha_core::domain::{validate_model_file_path, ModelFile, ModelProfile};
 use reqwest::{redirect, Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -32,7 +33,7 @@ pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DOWNLOAD_SIZE_MARGIN_PERCENT: u64 = 25;
 
 /// Placeholder SHA-256 sentinel used in unreleased catalogs; rejected unless explicitly allowed.
-pub const PENDING_RELEASE_MANIFEST_SHA256: &str = "pending-release-manifest";
+pub use kotoha_core::domain::PENDING_RELEASE_MANIFEST_SHA256;
 
 /// Phase of a model download operation emitted to progress callbacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +100,19 @@ pub struct DownloadedArtifact {
     /// Computed lowercase hex SHA-256 digest of the downloaded file.
     pub sha256: String,
     /// Whether SHA-256 was verified against an explicit 64-hex-digit digest.
+    pub verified: bool,
+}
+
+/// Result metadata returned when [`ModelDownloader::download_model`] succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedModel {
+    /// Final model directory (`<models_root>/<model_id>`).
+    pub dir: PathBuf,
+    /// Per-file results, in manifest order (paths point into `dir`).
+    pub files: Vec<DownloadedArtifact>,
+    /// Total bytes written across all files.
+    pub bytes_downloaded: u64,
+    /// `true` only when every file was verified against a real SHA-256 digest.
     pub verified: bool,
 }
 
@@ -337,6 +351,131 @@ impl ModelDownloader {
             verified,
         })
     }
+
+    /// Downloads every file of `profile` into `<models_root>/<model_id>/`.
+    ///
+    /// All entries are validated before any request is sent (safe relative paths, no duplicates,
+    /// download URL policy, and a real SHA-256 digest unless
+    /// [`ModelDownloaderConfig::allow_unverified_in_dev`] is set), so a catalog entry that still
+    /// carries [`PENDING_RELEASE_MANIFEST_SHA256`] fails closed without touching the network.
+    /// Files are streamed into a private staging directory and verified (SHA-256, plus the exact
+    /// manifest size when known); the staging directory is renamed into place only after every
+    /// file succeeded, so a model directory is either complete or left untouched. Progress is
+    /// reported as one aggregate stream across all files.
+    pub async fn download_model<F>(
+        &self,
+        profile: &ModelProfile,
+        models_root: &Path,
+        mut progress_cb: F,
+    ) -> Result<DownloadedModel, SetupError>
+    where
+        F: FnMut(DownloadProgress),
+    {
+        let model_id = profile.model_id.as_str();
+        if model_id.contains('/') || validate_model_file_path(model_id).is_err() {
+            return Err(SetupError::InvalidConfig(format!(
+                "model_id '{model_id}' is not a safe directory name"
+            )));
+        }
+        let plan = self.plan_model_files(&profile.files)?;
+        let total_bytes = profile
+            .total_size_bytes()
+            .unwrap_or_else(|| profile.estimated_size_bytes());
+
+        let final_dir = models_root.join(model_id);
+        let staging = sibling_work_dir(models_root, model_id, "staging");
+        let mut staging_guard = DirCleanupGuard::new(staging.clone());
+        fs::create_dir_all(&staging)?;
+
+        let mut completed_bytes: u64 = 0;
+        let mut artifacts = Vec::with_capacity(plan.len());
+        for file in plan {
+            let relative = relative_path(&file.path);
+            let dest = staging.join(&relative);
+            let offset = completed_bytes;
+            let artifact = self
+                .download_file_with_expected_size(
+                    model_id,
+                    &file.url,
+                    &dest,
+                    &file.sha256,
+                    Some(file.size_bytes.unwrap_or(total_bytes)),
+                    |p| {
+                        progress_cb(DownloadProgress {
+                            model_id: model_id.to_owned(),
+                            bytes_downloaded: offset.saturating_add(p.bytes_downloaded),
+                            total_bytes: Some(total_bytes),
+                            phase: match p.phase {
+                                DownloadPhase::Completed => DownloadPhase::Downloading,
+                                other => other,
+                            },
+                        });
+                    },
+                )
+                .await?;
+            if let Some(expected_size) = file.size_bytes {
+                if artifact.bytes_downloaded != expected_size {
+                    return Err(SetupError::InvalidConfig(format!(
+                        "model file '{}' is {} bytes but the manifest lists {expected_size}",
+                        file.path, artifact.bytes_downloaded
+                    )));
+                }
+            }
+            completed_bytes = completed_bytes.saturating_add(artifact.bytes_downloaded);
+            artifacts.push((relative, artifact));
+        }
+
+        commit_staging_dir(&staging, &final_dir, models_root, model_id)?;
+        staging_guard.disarm();
+
+        let verified = artifacts.iter().all(|(_, a)| a.verified);
+        let files = artifacts
+            .into_iter()
+            .map(|(relative, artifact)| DownloadedArtifact {
+                path: final_dir.join(relative),
+                ..artifact
+            })
+            .collect();
+        progress_cb(DownloadProgress {
+            model_id: model_id.to_owned(),
+            bytes_downloaded: completed_bytes,
+            total_bytes: Some(total_bytes.max(completed_bytes)),
+            phase: DownloadPhase::Completed,
+        });
+        Ok(DownloadedModel {
+            dir: final_dir,
+            files,
+            bytes_downloaded: completed_bytes,
+            verified,
+        })
+    }
+
+    /// Validates every manifest entry up front (fail-closed: nothing is downloaded when any
+    /// entry is invalid or carries an unverifiable digest).
+    fn plan_model_files<'a>(
+        &self,
+        files: &'a [ModelFile],
+    ) -> Result<Vec<&'a ModelFile>, SetupError> {
+        if files.is_empty() {
+            return Err(SetupError::InvalidConfig(
+                "model manifest lists no files".to_owned(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for file in files {
+            validate_model_file_path(&file.path)
+                .map_err(|err| SetupError::InvalidConfig(err.to_string()))?;
+            if !seen.insert(file.path.as_str()) {
+                return Err(SetupError::InvalidConfig(format!(
+                    "model manifest lists '{}' more than once",
+                    file.path
+                )));
+            }
+            Self::validate_download_url(&file.url)?;
+            validate_expected_sha256(&file.sha256, self.config.allow_unverified_in_dev)?;
+        }
+        Ok(files.iter().collect())
+    }
 }
 
 async fn stream_and_verify_download<F>(
@@ -426,22 +565,29 @@ fn effective_size_limit(max_download_bytes: u64, expected_size_bytes: Option<u64
     })
 }
 
-/// Removes leftover `*.part` files from interrupted downloads.
+/// Removes leftover `*.part` files and staging directories from interrupted downloads.
 ///
-/// Looks at
-/// `models_root` itself and its immediate sub-directories (`<root>/<model_id>/`). Intended to run
-/// once at startup, before any download is started. Returns the number of files removed.
+/// Looks at `models_root` itself and its immediate sub-directories (`<root>/<model_id>/`), and
+/// removes the `<root>/.<model_id>.staging-*` / `.old-*` work directories left behind by an
+/// interrupted [`ModelDownloader::download_model`]. Intended to run once at startup, before any
+/// download is started. Returns the number of entries removed.
 #[must_use]
 pub fn cleanup_stale_part_files(models_root: &Path) -> usize {
     let mut removed = 0;
     let mut dirs = vec![models_root.to_path_buf()];
     if let Ok(entries) = fs::read_dir(models_root) {
-        dirs.extend(
-            entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path()),
-        );
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if is_download_work_dir(&entry.file_name().to_string_lossy()) {
+                if fs::remove_dir_all(entry.path()).is_ok() {
+                    removed += 1;
+                }
+            } else {
+                dirs.push(entry.path());
+            }
+        }
     }
     for dir in dirs {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -475,6 +621,66 @@ fn unique_part_path_for(dest_path: &Path) -> PathBuf {
     let mut os_str = dest_path.as_os_str().to_os_string();
     os_str.push(format!(".{}.{seq}.part", std::process::id()));
     PathBuf::from(os_str)
+}
+
+fn is_download_work_dir(name: &str) -> bool {
+    name.starts_with('.') && (name.contains(".staging-") || name.contains(".old-"))
+}
+
+/// `<models_root>/.<model_id>.<kind>-<pid>-<seq>`: a sibling of the final model directory, so
+/// the final rename stays on one filesystem.
+fn sibling_work_dir(models_root: &Path, model_id: &str, kind: &str) -> PathBuf {
+    static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+    let seq = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+    models_root.join(format!(".{model_id}.{kind}-{}-{seq}", std::process::id()))
+}
+
+fn relative_path(manifest_path: &str) -> PathBuf {
+    manifest_path.split('/').collect()
+}
+
+/// Swaps `staging` into `final_dir`, keeping any previous installation until the swap succeeded.
+fn commit_staging_dir(
+    staging: &Path,
+    final_dir: &Path,
+    models_root: &Path,
+    model_id: &str,
+) -> Result<(), SetupError> {
+    if !final_dir.exists() {
+        fs::rename(staging, final_dir)?;
+        return Ok(());
+    }
+    let backup = sibling_work_dir(models_root, model_id, "old");
+    fs::rename(final_dir, &backup)?;
+    if let Err(err) = fs::rename(staging, final_dir) {
+        let _ = fs::rename(&backup, final_dir);
+        return Err(err.into());
+    }
+    let _ = fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+struct DirCleanupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl DirCleanupGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DirCleanupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
 }
 
 fn validate_expected_sha256(
@@ -647,7 +853,7 @@ fn is_private_or_loopback_host(host: &str) -> bool {
         || matches!(parse_ip_host(host), Some(IpAddr::V4(v4)) if v4.is_documentation())
 }
 
-fn bytes_to_lower_hex(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_lower_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(out, "{b:02x}");

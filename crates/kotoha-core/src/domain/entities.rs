@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 use crate::domain::error::CoreError;
 use crate::domain::secret::SecretRef;
@@ -23,7 +24,7 @@ const SPEAKER_COLOR_PALETTE: [&str; 12] = [
 ];
 
 /// Globally unique speaker identifier across multiple input sources (`source`, `user_id`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 pub struct SpeakerKey {
     /// Source application name from IPC `Hello.app_name` (e.g., `"mumble"`, `"ts3"`, `"mock"`).
     pub source: String,
@@ -253,7 +254,7 @@ pub enum AudioInputEvent {
 }
 
 /// Unique identifier correlating interim STT, final STT, and translated subtitle updates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
 pub struct UtteranceId(pub u64);
 
 /// Event emitted by an [`crate::domain::ports::SttStream`].
@@ -603,7 +604,7 @@ pub struct TranslationResult {
 }
 
 /// Lifecycle stage of a [`SubtitleEntry`] in the 3-stage UI update model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SubtitleStage {
     /// Phase A: streaming partial STT hypothesis.
@@ -618,7 +619,7 @@ pub enum SubtitleStage {
 }
 
 /// Subtitle card payload emitted to [`crate::domain::ports::SubtitleSink`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SubtitleEntry {
     /// Utterance identifier linking Phase A/B/C updates for the same card.
     pub utterance_id: UtteranceId,
@@ -643,7 +644,7 @@ pub struct SubtitleEntry {
 }
 
 /// Compute hardware target for local inference models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputeDevice {
     /// Automatically prefer CUDA/Metal when available, falling back to CPU.
@@ -657,7 +658,7 @@ pub enum ComputeDevice {
 }
 
 /// Model runtime backend identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelBackend {
     /// `CTranslate2` (`ct2rs`) neural machine translation backend.
@@ -668,81 +669,6 @@ pub enum ModelBackend {
     OpenAiCompatible,
 }
 
-/// Downloadable/selectable model profile metadata for runtime engine selection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelProfile {
-    /// Unique catalog ID (e.g., `"fugumt-en-ja-int8"`).
-    pub model_id: String,
-    /// Human-friendly display label.
-    pub display_name: String,
-    /// Execution backend.
-    pub backend: ModelBackend,
-    /// Supported translation pairs or `"multilingual"`.
-    pub supported_langs: Vec<String>,
-    /// Recommended compute device.
-    pub recommended_device: ComputeDevice,
-    /// Approximate download/disk footprint in megabytes.
-    pub size_mb: u32,
-    /// SPDX or model license identifier (e.g., `"CC-BY-SA-4.0"`, `"CC-BY-NC-4.0"`).
-    pub license: String,
-    /// Expected SHA-256 hex digest for integrity verification.
-    pub sha256: String,
-    /// Model archive download URL.
-    pub download_url: String,
-}
-
-/// Returns the built-in catalog of translation [`ModelProfile`]s specified in `DESIGN.md`.
-#[must_use]
-pub fn default_model_catalog() -> Vec<ModelProfile> {
-    vec![
-        ModelProfile {
-            model_id: "fugumt-en-ja-int8".to_owned(),
-            display_name: "FuguMT EN->JA (CPU Fast INT8)".to_owned(),
-            backend: ModelBackend::CTranslate2,
-            supported_langs: vec!["en->ja".to_owned()],
-            recommended_device: ComputeDevice::Cpu,
-            size_mb: 200,
-            license: "CC-BY-SA-4.0".to_owned(),
-            sha256: "pending-release-manifest".to_owned(),
-            download_url: "https://huggingface.co/kotoha-models/fugumt-en-ja-ct2-int8".to_owned(),
-        },
-        ModelProfile {
-            model_id: "opus-mt-en-ja-int8".to_owned(),
-            display_name: "OPUS-MT EN->JA (CPU Permissive INT8)".to_owned(),
-            backend: ModelBackend::CTranslate2,
-            supported_langs: vec!["en->ja".to_owned()],
-            recommended_device: ComputeDevice::Cpu,
-            size_mb: 150,
-            license: "CC-BY-4.0".to_owned(),
-            sha256: "pending-release-manifest".to_owned(),
-            download_url: "https://huggingface.co/kotoha-models/opus-mt-en-ja-ct2-int8".to_owned(),
-        },
-        ModelProfile {
-            model_id: "nllb-200-distilled-600m-int8".to_owned(),
-            display_name: "NLLB-200 Distilled 600M (Multilingual INT8, Non-Commercial)".to_owned(),
-            backend: ModelBackend::CTranslate2,
-            supported_langs: vec!["multilingual".to_owned()],
-            recommended_device: ComputeDevice::Auto,
-            size_mb: 650,
-            license: "CC-BY-NC-4.0".to_owned(),
-            sha256: "pending-release-manifest".to_owned(),
-            download_url: "https://huggingface.co/kotoha-models/nllb-200-distilled-600m-ct2-int8"
-                .to_owned(),
-        },
-        ModelProfile {
-            model_id: "nllb-200-1.3b-fp16".to_owned(),
-            display_name: "NLLB-200 1.3B (High-Accuracy GPU FP16, Non-Commercial)".to_owned(),
-            backend: ModelBackend::CTranslate2,
-            supported_langs: vec!["multilingual".to_owned()],
-            recommended_device: ComputeDevice::Cuda,
-            size_mb: 2600,
-            license: "CC-BY-NC-4.0".to_owned(),
-            sha256: "pending-release-manifest".to_owned(),
-            download_url: "https://huggingface.co/kotoha-models/nllb-200-1.3b-ct2-fp16".to_owned(),
-        },
-    ]
-}
-
 /// Runtime-selectable translation provider configuration.
 ///
 /// Holds **no secrets and no secret references**. Credentials (API keys, bearer tokens and the GAS
@@ -751,7 +677,7 @@ pub fn default_model_catalog() -> Vec<ModelProfile> {
 /// variant (see [`TranslationProviderConfig::required_secret_refs`]). Because the key names are not
 /// user-chosen, one provider's secret can never be sent to another provider's host. Both `Debug`
 /// and `Serialize` are therefore safe on this type.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranslationProviderConfig {
     /// Local `CTranslate2` NMT model selected by `model_id` and compute target.

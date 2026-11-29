@@ -6,11 +6,14 @@ mod common;
 
 use std::fs;
 
-use common::{create_model_dir, unique_temp_dir};
-use kotoha_core::domain::{default_model_catalog, ComputeDevice, CoreError};
+use common::{create_model_dir, model_bin_only, unique_temp_dir};
+use kotoha_core::domain::{
+    default_model_catalog, ComputeDevice, CoreError, ModelFile, PENDING_RELEASE_MANIFEST_SHA256,
+};
 use kotoha_translate_local::{
-    resolve_compute_device_with_caps, validate_model_dir_layout, validate_model_id,
-    verify_file_sha256, HardwareCapabilities, ResolvedDevice,
+    compute_file_sha256_hex, resolve_compute_device_with_caps, validate_model_dir_layout,
+    validate_model_id, verify_file_sha256, verify_model_files, HardwareCapabilities,
+    ResolvedDevice,
 };
 
 #[test]
@@ -141,6 +144,58 @@ fn sha256_verification_and_model_layout_checks() {
     let missing_tok =
         validate_model_dir_layout(&root.join("no-tokenizer")).expect_err("missing tokenizer");
     assert!(matches!(missing_tok, CoreError::NotConfigured(_)));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verify_model_files_checks_every_manifest_file_and_refuses_pending_digests() {
+    let root = unique_temp_dir("kotoha_nmt_files");
+    let _ = fs::remove_dir_all(&root);
+    let sha_bin = create_model_dir(&root, "fugumt-en-ja-int8", b"weights", "spm");
+    let model_dir = root.join("fugumt-en-ja-int8");
+    let sha_spm = compute_file_sha256_hex(&model_dir.join("source.spm")).unwrap();
+
+    let mut profile = default_model_catalog()
+        .into_iter()
+        .find(|p| p.model_id == "fugumt-en-ja-int8")
+        .unwrap();
+
+    // The shipped catalog still carries pending digests: loading is refused (fail-closed).
+    let pending = verify_model_files(&model_dir, &profile).expect_err("pending refused");
+    assert!(matches!(pending, CoreError::NotConfigured(_)));
+
+    profile.files = model_bin_only(&sha_bin);
+    profile.files.push(ModelFile {
+        path: "source.spm".to_owned(),
+        url: "https://example.com/source.spm".to_owned(),
+        size_bytes: Some(3),
+        sha256: sha_spm,
+    });
+    assert!(verify_model_files(&model_dir, &profile).is_ok());
+
+    // A tampered secondary file is detected, not only model.bin.
+    fs::write(model_dir.join("source.spm"), b"SPM").unwrap();
+    let tampered = verify_model_files(&model_dir, &profile).expect_err("tampered spm");
+    assert!(matches!(tampered, CoreError::Translation(_)));
+
+    // Size mismatch is reported before hashing.
+    fs::write(model_dir.join("source.spm"), b"spm-longer").unwrap();
+    let size = verify_model_files(&model_dir, &profile).expect_err("size mismatch");
+    assert!(matches!(size, CoreError::Translation(ref m) if m.contains("size")));
+
+    // Missing files and unsafe paths are refused.
+    profile.files[1].path = "missing.spm".to_owned();
+    assert!(verify_model_files(&model_dir, &profile).is_err());
+    profile.files[1].path = "../escape".to_owned();
+    assert!(matches!(
+        verify_model_files(&model_dir, &profile),
+        Err(CoreError::InvalidModelCatalog(_))
+    ));
+    profile.files[1].sha256 = PENDING_RELEASE_MANIFEST_SHA256.to_owned();
+    profile.files.truncate(1);
+    profile.files[0].sha256 = PENDING_RELEASE_MANIFEST_SHA256.to_owned();
+    assert!(verify_model_files(&model_dir, &profile).is_err());
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -11,7 +11,7 @@ use kotoha_translate_http::HttpTranslatorFactory;
 use crate::backend::{DefaultLocalNmtBackendLoader, LocalNmtBackendLoader};
 use crate::config::{
     resolve_compute_device_with_caps, resolve_model_profile, validate_model_dir_layout,
-    verify_file_sha256, HardwareCapabilities,
+    verify_model_files, HardwareCapabilities,
 };
 use crate::translator::LocalNmtTranslator;
 
@@ -102,10 +102,10 @@ impl TranslatorFactory for LocalNmtTranslatorFactory {
 
         let profile = resolve_model_profile(model_id, &self.custom_profiles)?;
         let model_dir = self.models_root_dir.join(&profile.model_id);
-        let model_bin = validate_model_dir_layout(&model_dir)?;
+        validate_model_dir_layout(&model_dir)?;
         let threads_val = threads.unwrap_or(0);
         if self.verify_sha256 {
-            verify_file_sha256(&model_bin, &profile.sha256)?;
+            verify_model_files(&model_dir, &profile)?;
         }
 
         let resolved_device =

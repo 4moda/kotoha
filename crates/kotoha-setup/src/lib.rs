@@ -2,14 +2,16 @@
 //! and persistent settings store.
 
 pub mod error;
+pub mod manifest_tool;
 pub mod model_downloader;
 pub mod plugin_installer;
 pub mod settings_store;
 
 pub use error::SetupError;
+pub use manifest_tool::{hash_model_dir, render_manifest_entry, ManifestEntry};
 pub use model_downloader::{
     cleanup_stale_part_files, part_path_for, DownloadPhase, DownloadProgress, DownloadedArtifact,
-    ModelDownloader, ModelDownloaderConfig, DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_SECS,
+    DownloadedModel, ModelDownloader, ModelDownloaderConfig, DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_SECS,
     DEFAULT_DOWNLOAD_READ_TIMEOUT_SECS, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_DOWNLOAD_REDIRECTS,
     DOWNLOAD_SIZE_MARGIN_PERCENT, PENDING_RELEASE_MANIFEST_SHA256,
 };

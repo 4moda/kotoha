@@ -40,6 +40,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Rust is the single source of truth for UI types: fail when the checked-in
+      # app/ui/src/types/generated/*.ts no longer match (regenerate with KOTOHA_UPDATE_TS_BINDINGS=1).
+      - name: Check generated TypeScript bindings (kotoha-core)
+        run: cargo test -p kotoha-core --test ts_bindings_test
+
   cpp-lint:
     name: C++ Lint (clang-format & clang-tidy)
     runs-on: ubuntu-latest
@@ -178,6 +183,10 @@ jobs:
 
       - name: Run Clippy (kotoha-app)
         run: cargo clippy --manifest-path app/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Check generated TypeScript bindings (kotoha-app, exact)
+        if: runner.os == 'Linux'
+        run: cargo test --manifest-path app/src-tauri/Cargo.toml --test ts_bindings_test
 
       - name: Run unit tests (kotoha-app)
         run: cargo test --manifest-path app/src-tauri/Cargo.toml

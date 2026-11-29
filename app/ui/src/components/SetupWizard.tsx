@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { MODEL_CATALOG, findModelProfile } from '../data/modelCatalog';
+import { findModelProfile, hasPendingHashes } from '../data/modelCatalog';
 import type {
   ConnectionStatus,
   DownloadProgressEvent,
   HostOsPlatform,
+  ModelProfile,
   PluginInstallResult,
   TranslationProviderConfig,
 } from '../types/kotoha';
@@ -13,6 +14,8 @@ export interface SetupWizardProps {
   detectedMumblePaths: readonly string[];
   isFlatpakMumble: boolean;
   connection: ConnectionStatus;
+  /** Selectable local models (from the Rust snapshot's `model_catalog`). */
+  modelCatalog: readonly ModelProfile[];
   selectedModelId: string;
   downloadProgress: DownloadProgressEvent | null;
   wizardCompleted: boolean;
@@ -33,6 +36,7 @@ export function SetupWizard({
   detectedMumblePaths,
   isFlatpakMumble,
   connection,
+  modelCatalog,
   selectedModelId,
   downloadProgress,
   wizardCompleted,
@@ -53,7 +57,7 @@ export function SetupWizard({
   const [completing, setCompleting] = useState(false);
   const [completeError, setCompleteError] = useState<string | null>(null);
 
-  const selectedModel = findModelProfile(chosenModelId);
+  const selectedModel = findModelProfile(modelCatalog, chosenModelId);
   const activeProgress =
     downloadProgress && downloadProgress.model_id === chosenModelId ? downloadProgress : null;
   const progressPercent =
@@ -280,7 +284,7 @@ export function SetupWizard({
           </div>
 
           <div className="model-profile-grid" role="radiogroup" aria-label="Local Model Profiles">
-            {MODEL_CATALOG.map((profile) => {
+            {modelCatalog.map((profile) => {
               const isSelected = chosenModelId === profile.model_id;
               return (
                 <button
@@ -310,12 +314,17 @@ export function SetupWizard({
                     {profile.supported_langs.join(', ')}
                   </p>
                   <p className="wizard-model-summary">{profile.summary}</p>
+                  {hasPendingHashes(profile) && (
+                    <p className="wizard-model-meta" data-testid={`wizard-model-pending-${profile.model_id}`}>
+                      SHA-256 未確定 (pending release manifest)
+                    </p>
+                  )}
                 </button>
               );
             })}
           </div>
 
-          {selectedModel.license_caution === 'non_commercial' && (
+          {selectedModel?.license_caution === 'non_commercial' && (
             <p className="caution-notice" data-testid="wizard-non-commercial-note">
               非商用ライセンス注意: {selectedModel.display_name} ({selectedModel.license})
               は非商用用途のみ利用可能です。
@@ -412,11 +421,11 @@ export function SetupWizard({
               data-testid="download-model-btn"
               className="btn btn-primary"
               onClick={handleDownloadModel}
-              disabled={downloadingModel}
+              disabled={downloadingModel || !selectedModel}
             >
               {downloadingModel
                 ? 'モデル導入中…'
-                : `${selectedModel.model_id} をダウンロード & 検証`}
+                : `${selectedModel?.model_id ?? chosenModelId} をダウンロード & 検証`}
             </button>
             <button
               type="button"

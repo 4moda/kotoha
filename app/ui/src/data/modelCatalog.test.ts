@@ -1,25 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BUNDLED_MODEL_CATALOG,
+  BUNDLED_MODEL_CATALOG_MANIFEST,
   COMPUTE_DEVICES,
-  MODEL_CATALOG,
+  PENDING_RELEASE_MANIFEST_SHA256,
   PROVIDER_METADATA,
-  SPEAKER_COLOR_PALETTE,
   createDefaultProviderConfig,
   findModelProfile,
-  getDeterministicSpeakerColor,
+  hasPendingHashes,
 } from './modelCatalog';
+import * as catalogModule from './modelCatalog';
 
 describe('modelCatalog', () => {
-  it('computes deterministic 64-bit FNV-1a speaker colors matching Rust SpeakerKey::color_hex()', () => {
-    expect(SPEAKER_COLOR_PALETTE).toHaveLength(12);
-    expect(getDeterministicSpeakerColor({ source: 'mumble', user_id: 42 })).toBe('#F472B6');
-    expect(getDeterministicSpeakerColor({ source: 'ts3', user_id: 42 })).toBe('#38BDF8');
-    expect(getDeterministicSpeakerColor({ source: 'mumble', user_id: 12 })).toBe('#38BDF8');
-    expect(getDeterministicSpeakerColor({ source: 'mumble', user_id: 27 })).toBe('#FBBF24');
-    expect(getDeterministicSpeakerColor({ source: 'mumble', user_id: 41 })).toBe('#34D399');
-    expect(
-      getDeterministicSpeakerColor({ source: 'discord-jp日本語', user_id: 0xdeadbeef }),
-    ).toBe('#60A5FA');
+  it('no longer computes speaker colours in the UI (Rust sends speaker_color)', () => {
+    expect('getDeterministicSpeakerColor' in catalogModule).toBe(false);
+    expect('SPEAKER_COLOR_PALETTE' in catalogModule).toBe(false);
   });
 
   it('produces TranslationProviderConfig objects matching Rust serde schema', () => {
@@ -55,30 +50,47 @@ describe('modelCatalog', () => {
     });
   });
 
-  it('exposes complete MODEL_CATALOG profiles with license caution metadata and fallback lookup', () => {
-    expect(MODEL_CATALOG.map((profile) => profile.model_id)).toEqual([
+  it('reads the shared Rust manifest with license caution metadata and fallback lookup', () => {
+    expect(BUNDLED_MODEL_CATALOG_MANIFEST.schema_version).toBe(1);
+    expect(BUNDLED_MODEL_CATALOG.map((profile) => profile.model_id)).toEqual([
       'fugumt-en-ja-int8',
       'opus-mt-en-ja-int8',
       'nllb-200-distilled-600m-int8',
       'nllb-200-1.3b-fp16',
     ]);
 
-    for (const profile of MODEL_CATALOG) {
+    for (const profile of BUNDLED_MODEL_CATALOG) {
       expect(profile.backend).toBe('c_translate2');
       expect(profile.size_mb).toBeGreaterThan(0);
-      expect(profile.supported_devices.length).toBeGreaterThan(0);
-      expect(profile.download_url).toMatch(/^https:\/\//);
+      expect(profile.supported_devices).toContain(profile.recommended_device);
+      expect(profile.files.map((file) => file.path)).toContain('model.bin');
+      for (const file of profile.files) {
+        expect(file.url).toMatch(/^https:\/\//);
+      }
     }
 
-    expect(findModelProfile('fugumt-en-ja-int8').license_caution).toBe('commercial_ok');
-    expect(findModelProfile('opus-mt-en-ja-int8').license_caution).toBe('commercial_ok');
-    expect(findModelProfile('nllb-200-distilled-600m-int8').license_caution).toBe(
-      'non_commercial',
-    );
-    expect(findModelProfile('nllb-200-1.3b-fp16').license_caution).toBe('non_commercial');
+    const lookup = (id: string) => findModelProfile(BUNDLED_MODEL_CATALOG, id);
+    expect(lookup('fugumt-en-ja-int8')?.license_caution).toBe('commercial_ok');
+    expect(lookup('opus-mt-en-ja-int8')?.license_caution).toBe('commercial_ok');
+    expect(lookup('nllb-200-distilled-600m-int8')?.license_caution).toBe('non_commercial');
+    expect(lookup('nllb-200-1.3b-fp16')?.license_caution).toBe('non_commercial');
 
-    // Unknown model ID falls back to default first profile
-    expect(findModelProfile('unknown-model-id').model_id).toBe('fugumt-en-ja-int8');
+    // Unknown model ID falls back to the first profile; an empty catalog has none.
+    expect(lookup('unknown-model-id')?.model_id).toBe('fugumt-en-ja-int8');
+    expect(findModelProfile([], 'fugumt-en-ja-int8')).toBeUndefined();
+  });
+
+  it('flags catalog entries whose SHA-256 is still pending (owner action, #68)', () => {
+    for (const profile of BUNDLED_MODEL_CATALOG) {
+      expect(hasPendingHashes(profile)).toBe(true);
+    }
+    const [first] = BUNDLED_MODEL_CATALOG;
+    const pinned = {
+      ...first!,
+      files: first!.files.map((file) => ({ ...file, sha256: 'a'.repeat(64), size_bytes: 1 })),
+    };
+    expect(hasPendingHashes(pinned)).toBe(false);
+    expect(PENDING_RELEASE_MANIFEST_SHA256).toBe('pending-release-manifest');
   });
 
   it('defines all compute devices and all 6 translation providers', () => {

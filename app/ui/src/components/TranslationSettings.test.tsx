@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { createDefaultProviderConfig } from '../data/modelCatalog';
+import { BUNDLED_MODEL_CATALOG, createDefaultProviderConfig } from '../data/modelCatalog';
 import type {
   GlossarySettingsState,
   OverlayDisplayOptions,
@@ -74,6 +74,7 @@ function StatefulTranslationSettings({
 
   return (
     <TranslationSettings
+      modelCatalog={BUNDLED_MODEL_CATALOG}
       srcLang={srcLang}
       tgtLang={tgtLang}
       provider={provider}
@@ -136,10 +137,42 @@ describe('TranslationSettings', () => {
     expect(screen.getByTestId('config-local-model')).toBeInTheDocument();
   });
 
+  it('lists only the catalog it receives from the snapshot and shows pinned digests', () => {
+    const [first] = BUNDLED_MODEL_CATALOG;
+    const pinned = {
+      ...first!,
+      files: first!.files.map((file) => ({ ...file, sha256: 'a'.repeat(64), size_bytes: 1 })),
+    };
+    render(
+      <TranslationSettings
+        modelCatalog={[pinned]}
+        srcLang="en"
+        tgtLang="ja"
+        provider={createDefaultProviderConfig('local_model')}
+        secrets={NO_SECRETS}
+        overlayOptions={defaultOverlayOptions}
+        glossarySettings={defaultGlossarySettings}
+        onChangeLanguages={vi.fn()}
+        onChangeProvider={vi.fn()}
+        onSetSecret={vi.fn()}
+        onClearSecret={vi.fn()}
+        onChangeOverlayOptions={vi.fn()}
+        onChangeGlossarySettings={vi.fn()}
+      />,
+    );
+    const select = screen.getByTestId('local-model-select') as HTMLSelectElement;
+    expect(select.options).toHaveLength(1);
+    expect(screen.getByTestId('model-integrity-value')).toHaveTextContent(
+      `Pinned (${pinned.files.length} files)`,
+    );
+    expect(screen.queryByTestId('pending-sha256-warning')).not.toBeInTheDocument();
+  });
+
   it('selects local model profiles, compute devices, and displays license notices', () => {
     const onChangeProvider = vi.fn();
     const { rerender } = render(
       <TranslationSettings
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         srcLang="en"
         tgtLang="ja"
         provider={createDefaultProviderConfig('local_model')}
@@ -158,6 +191,9 @@ describe('TranslationSettings', () => {
     expect(screen.getByTestId('model-license-badge')).toHaveTextContent('CC-BY-SA-4.0');
     expect(screen.getByTestId('model-size-value')).toHaveTextContent('200 MB');
     expect(screen.queryByTestId('non-commercial-warning')).not.toBeInTheDocument();
+    // The shipped manifest has no real SHA-256 yet: the UI says so instead of implying it is verified.
+    expect(screen.getByTestId('model-integrity-value')).toHaveTextContent('Pending release manifest');
+    expect(screen.getByTestId('pending-sha256-warning')).toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId('local-model-select'), {
       target: { value: 'nllb-200-1.3b-fp16' },
@@ -171,6 +207,7 @@ describe('TranslationSettings', () => {
 
     rerender(
       <TranslationSettings
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         srcLang="en"
         tgtLang="ja"
         provider={{
@@ -214,6 +251,7 @@ describe('TranslationSettings', () => {
 
     render(
       <TranslationSettings
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         srcLang="en"
         tgtLang="ja"
         provider={createDefaultProviderConfig('local_model')}
@@ -259,6 +297,7 @@ describe('TranslationSettings', () => {
 
     render(
       <TranslationSettings
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         srcLang="en"
         tgtLang="ja"
         provider={createDefaultProviderConfig('local_model')}
@@ -381,6 +420,7 @@ describe('TranslationSettings status notices', () => {
     const onDismiss = vi.fn();
     render(
       <TranslationSettings
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         srcLang="en"
         tgtLang="ja"
         provider={createDefaultProviderConfig('local_model')}
