@@ -398,7 +398,13 @@ body {
   font-size: 0.8em;
 }
 
-.subtitle-slot-ghost::before {
+.subtitle-slot-ghost[data-speaker]::before {
+  content: attr(data-speaker);
+  font-weight: max(700, var(--subtitle-font-weight));
+  margin-right: 0.5em;
+}
+
+.subtitle-slot-ghost::after {
   content: attr(data-ghost);
 }
 

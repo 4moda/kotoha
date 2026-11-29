@@ -54,6 +54,46 @@ function renderedLineCount(page: Page) {
   });
 }
 
+/** Where the newest utterance's speaker and the end of its translation are, relative to the region. */
+function newestVisibility(page: Page, id: number) {
+  return page.evaluate((utteranceId) => {
+    const region = document.querySelector('[data-testid=subtitle-region]') as HTMLElement;
+    const bounds = region.getBoundingClientRect();
+    const inside = (rect: DOMRect) => rect.top >= bounds.top - 0.5 && rect.bottom <= bounds.bottom + 0.5;
+    const speaker = document
+      .querySelector(`[data-testid="speaker-name-${utteranceId}"]`)!
+      .getBoundingClientRect();
+    const text = document.querySelector(`[data-testid="subtitle-text-${utteranceId}"]`)!;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    const lines = [...range.getClientRects()].filter((rect) => rect.width > 0);
+    const li = document.querySelector(`[data-testid="subtitle-entry-${utteranceId}"]`)!;
+    return {
+      speakerVisible: inside(speaker),
+      textEndVisible: inside(lines[lines.length - 1]!),
+      newestAtTop: Math.abs(li.getBoundingClientRect().top - bounds.top) <= 0.5,
+      masked: region.classList.contains('is-overflowing'),
+    };
+  }, id);
+}
+
+/** Reserved slot height vs. the source height and the cap (region minus source, >= 1 line). */
+function reservation(page: Page, id: number) {
+  return page.evaluate((utteranceId) => {
+    const region = document.querySelector('[data-testid=subtitle-region]') as HTMLElement;
+    const linePx = parseFloat(getComputedStyle(region).lineHeight);
+    const regionHeight = region.getBoundingClientRect().height;
+    const source = document
+      .querySelector(`[data-testid="subtitle-source-${utteranceId}"]`)!
+      .getBoundingClientRect().height;
+    const reserve = document
+      .querySelector(`[data-testid="subtitle-reserve-${utteranceId}"]`)!
+      .getBoundingClientRect().height;
+    const cap = Math.max(1, Math.floor((regionHeight - source + 0.5) / linePx)) * linePx;
+    return { linePx, source, reserve, cap };
+  }, id);
+}
+
 function overlayMetrics(page: Page) {
   return page.evaluate(() => {
     const overlay = document.querySelector('[data-testid=subtitle-overlay]') as HTMLElement;
@@ -95,9 +135,110 @@ for (const viewport of [
           `${position.key} resized`,
         ).toBeLessThan(0.5);
       }
+      expect((await newestVisibility(page, id)).textEndVisible).toBe(true);
     }
   });
 }
+
+test('with max_lines 1 the speaker is shown while pending and the translation once it arrives', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.getByTestId('mode-settings-btn').click();
+  await page.getByTestId('overlay-max-lines').fill('1');
+  await page.getByTestId('mode-overlay-btn').click();
+  // show_source_text stays at its default (on): the source line takes the only line while pending.
+
+  for (let i = 0; i < 2; i += 1) {
+    const id = 104 + i;
+    await page.getByTestId('simulate-utterance-btn').click();
+    await waitForStage(page, id, 'final_pending_translation');
+    await expect(page.getByTestId(`subtitle-source-${id}`)).toHaveCount(1);
+    const pending = await newestVisibility(page, id);
+    expect(pending.speakerVisible).toBe(true);
+    expect(pending.newestAtTop).toBe(true);
+    // The top-edge fade never dims the newest speaker line.
+    expect(pending.masked).toBe(false);
+
+    await waitForStage(page, id, 'translated');
+    const translated = await newestVisibility(page, id);
+    expect(translated.textEndVisible).toBe(true);
+  }
+});
+
+test('a long translation in a 2-line region shows its end', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.getByTestId('mode-settings-btn').click();
+  await page.getByTestId('overlay-max-lines').fill('2');
+  await page.getByTestId('provider-tab-mock').click();
+  await page.getByLabel('Output Prefix').fill('長い訳文のテストです。'.repeat(9));
+  await page.getByTestId('mode-overlay-btn').click();
+
+  await page.getByTestId('simulate-utterance-btn').click();
+  await waitForStage(page, 104, 'final_pending_translation');
+  const pending = await newestVisibility(page, 104);
+  expect(pending.speakerVisible).toBe(true);
+  // Source (1 line) + reservation (1 line) fill the region exactly while older lines are cut
+  // above it: the top-edge fade must not dim the newest speaker line.
+  expect(pending.newestAtTop).toBe(true);
+  expect(pending.masked).toBe(false);
+  await waitForStage(page, 104, 'translated');
+  expect((await newestVisibility(page, 104)).textEndVisible).toBe(true);
+});
+
+test('the pending reservation matches the rendered source line count, capped to the region', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await page.getByTestId('mode-settings-btn').click();
+  await page.getByTestId('overlay-font-size').fill('32');
+  await page.getByTestId('overlay-max-lines').fill('3');
+  await page.getByTestId('mode-overlay-btn').click();
+
+  let capped = 0;
+  for (let i = 0; i < 2; i += 1) {
+    const id = 104 + i;
+    await page.getByTestId('simulate-utterance-btn').click();
+    await waitForStage(page, id, 'final_pending_translation');
+    const r = await reservation(page, id);
+    expect(r.reserve).toBeCloseTo(Math.min(r.source, r.cap), 0);
+    if (r.source > r.cap + 0.5) capped += 1;
+    await waitForStage(page, id, 'translated');
+  }
+  // Precondition: at least one source is taller than the cap, so the cap is really exercised.
+  expect(capped).toBeGreaterThan(0);
+
+  // Uncapped (10 lines): the reservation equals the source exactly, speaker name included.
+  await page.getByTestId('mode-settings-btn').click();
+  await page.getByTestId('overlay-max-lines').fill('10');
+  await page.getByTestId('mode-overlay-btn').click();
+  for (let i = 0; i < 2; i += 1) {
+    const id = 106 + i;
+    await page.getByTestId('simulate-utterance-btn').click();
+    await waitForStage(page, id, 'final_pending_translation');
+    const r = await reservation(page, id);
+    expect(r.source).toBeGreaterThanOrEqual(r.linePx * 2 - 0.5);
+    expect(r.reserve).toBeCloseTo(r.source, 0);
+    await waitForStage(page, id, 'translated');
+  }
+});
+
+test('only the fade-out is animated (new speech appears at once)', async ({ page }) => {
+  await openOverlayPreview(page);
+  const transitions = await page.evaluate(() => {
+    const overlay = document.querySelector('[data-testid=subtitle-overlay]') as HTMLElement;
+    const visible = getComputedStyle(overlay).transitionProperty;
+    overlay.classList.add('is-idle');
+    const idle = getComputedStyle(overlay).transitionProperty;
+    overlay.classList.remove('is-idle');
+    return { visible, idle };
+  });
+  expect(transitions.visible).not.toMatch(/opacity|all/);
+  expect(transitions.idle).toMatch(/opacity/);
+});
 
 test('overlay height stays within the configured line count for any number or length of utterances', async ({
   page,
@@ -127,12 +268,9 @@ test('overlay height stays within the configured line count for any number or le
     expect(await renderedLineCount(page)).toBeLessThanOrEqual(3);
   }
 
-  // Even when the newest utterance alone is taller than the region, its speaker line stays
-  // visible (it is aligned to the region top; the overflow is clipped below instead).
-  const regionBox = (await page.getByTestId('subtitle-region').boundingBox())!;
-  const speaker = (await page.getByTestId('speaker-name-109').boundingBox())!;
-  expect(speaker.y).toBeGreaterThanOrEqual(regionBox.y - 0.5);
-  expect(speaker.y + speaker.height).toBeLessThanOrEqual(regionBox.y + regionBox.height + 0.5);
+  // The newest utterance alone is taller than the region here: once translated, the end of the
+  // translation is what stays visible (its start is clipped at the top instead).
+  expect((await newestVisibility(page, 109)).textEndVisible).toBe(true);
 });
 
 /** Vertical position of the given elements, by test id. */

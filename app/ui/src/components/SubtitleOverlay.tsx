@@ -106,11 +106,13 @@ function SubtitleLine({
       )}
       <p className="subtitle-target" data-testid={`subtitle-target-${entry.utterance_id}`}>
         {reserve && (
-          // Rendered through CSS `content: attr()`, so it is neither read out nor matched as text.
+          // Rendered through CSS `content: attr()` (speaker in ::before, text in ::after, styled
+          // like the source line), so it is neither read out nor matched as text.
           <span
             className="subtitle-slot-ghost"
             aria-hidden="true"
             data-ghost={entry.src_text}
+            {...(showSpeaker ? { 'data-speaker': entry.speaker_name } : {})}
             data-testid={`subtitle-reserve-${entry.utterance_id}`}
           />
         )}
@@ -197,11 +199,22 @@ export function SubtitleOverlay({
         const cap = `${lines * linePx}px`;
         if (ghost.style.maxHeight !== cap) ghost.style.maxHeight = cap;
       }
+      // The newest utterance taller than the region: while it is pending, show its start
+      // (speaker + first source line); once translated, keep the default bottom alignment so the
+      // end of the translation is visible (its start is clipped / faded at the top instead).
       const newest = list.lastElementChild as HTMLElement | null;
-      const excess = newest ? newest.offsetHeight - regionHeight : 0;
+      const stage = newest?.dataset.stage;
+      const pending = stage === 'interim' || stage === 'final_pending_translation';
+      const excess = newest && pending ? newest.offsetHeight - regionHeight : 0;
       const margin = excess > 0.5 ? `${-excess}px` : '';
       if (list.style.marginBottom !== margin) list.style.marginBottom = margin;
-      region.classList.toggle('is-overflowing', list.offsetHeight > regionHeight + 1);
+      // Fade the top edge only when something is cut there, and never when the newest utterance
+      // starts exactly at the region top (its speaker line must stay at full strength).
+      const newestTop = newest
+        ? newest.getBoundingClientRect().top - region.getBoundingClientRect().top
+        : 0;
+      const cutAtTop = list.offsetHeight - (excess > 0.5 ? excess : 0) > regionHeight + 1;
+      region.classList.toggle('is-overflowing', cutAtTop && Math.abs(newestTop) > 0.5);
     };
     update();
     if (typeof ResizeObserver === 'undefined') return;

@@ -105,6 +105,8 @@ describe('SubtitleOverlay', () => {
     const ghost = screen.getByTestId('subtitle-reserve-103');
     expect(ghost).toHaveAttribute('aria-hidden', 'true');
     expect(ghost).toHaveAttribute('data-ghost', 'Hold on, reloading my...');
+    // The reservation mirrors the rendered source line, speaker name included.
+    expect(ghost).toHaveAttribute('data-speaker', 'Ren');
     expect(ghost).toBeEmptyDOMElement();
 
     rerender(
@@ -417,5 +419,17 @@ describe('outlineTextShadow', () => {
 
   it('falls back to a drop shadow only for width 0', () => {
     expect(outlineTextShadow(0)).toBe('0 1px 3px rgba(0, 0, 0, 0.9)');
+  });
+});
+
+describe('SubtitleOverlay reservation without speaker names', () => {
+  it('omits the speaker from the reservation when speaker names are hidden', () => {
+    render(
+      <SubtitleOverlay
+        entries={[sampleEntries[2]!]}
+        options={{ ...baseOptions, show_speaker_name: false }}
+      />,
+    );
+    expect(screen.getByTestId('subtitle-reserve-103')).not.toHaveAttribute('data-speaker');
   });
 });
