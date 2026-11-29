@@ -2669,3 +2669,153 @@ async fn interim_card_superseded_without_a_final_is_resolved() {
     assert_eq!(snapshot.translations_skipped, 1);
     assert_eq!(snapshot.shutdown_timeouts, 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn worker_aborted_while_reporting_a_superseded_interim_reports_only_the_shown_card() {
+    // The skip report of utterance 1 (superseded by the Interim of utterance 2) hangs, so the
+    // worker is aborted at the shutdown timeout inside that emit. Utterance 1 is still on screen
+    // and must be reported by the shutdown fence; utterance 2 was never shown and must not be.
+    let sink = Arc::new(HangOnFirstFailureSink {
+        inner: CollectingSubtitleSink::new(),
+        hung: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pipeline = pipeline_with_config(
+        Arc::new(InterimOnlySttEngine::default()),
+        Arc::new(MockTranslator::new("mock", "[ja] ")),
+        sink.clone(),
+        |c| c.shutdown_timeout = Duration::from_secs(1),
+    );
+    let stats = pipeline.stats_handle();
+    let (_pipeline, result) = run_with_events(
+        pipeline,
+        vec![connected(1), sine_frame(1, 0), sine_frame(1, 1)],
+    )
+    .await;
+    result.expect("run");
+
+    assert!(
+        sink.hung.load(AtomicOrdering::SeqCst),
+        "the skip report of the superseded card hung"
+    );
+    let entries = sink.inner.entries().await;
+    let stages: Vec<(u64, SubtitleStage)> = entries
+        .iter()
+        .map(|e| (e.utterance_id.0, e.stage))
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            (1, SubtitleStage::Interim),
+            (1, SubtitleStage::TranslationFailed)
+        ],
+        "only the card on screen is resolved, by the shutdown fence"
+    );
+    assert_eq!(
+        entries[1].failure_reason.as_deref(),
+        Some(TRANSLATION_SKIPPED_REASON)
+    );
+    assert_eq!(stats.snapshot().shutdown_timeouts, 1);
+}
+
+/// STT engine whose streams return an Interim of utterance 1 for the first speech chunk and a
+/// Final of utterance 2 (with no Interim of its own) for the second.
+struct InterimThenOtherFinalSttEngine;
+
+impl kotoha_core::domain::SttEngine for InterimThenOtherFinalSttEngine {
+    fn name(&self) -> &'static str {
+        "interim-then-other-final-stt"
+    }
+
+    fn create_stream(
+        &self,
+        speaker_key: SpeakerKey,
+        _src_lang: &LanguageCode,
+    ) -> Result<Box<dyn kotoha_core::domain::SttStream>, CoreError> {
+        Ok(Box::new(InterimThenOtherFinalSttStream {
+            speaker_key,
+            calls: 0,
+        }))
+    }
+}
+
+struct InterimThenOtherFinalSttStream {
+    speaker_key: SpeakerKey,
+    calls: u64,
+}
+
+impl kotoha_core::domain::SttStream for InterimThenOtherFinalSttStream {
+    fn accept_audio(
+        &mut self,
+        samples_16k_mono: &[f32],
+        timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        if samples_16k_mono.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.calls += 1;
+        let (id, text, is_final) = match self.calls {
+            1 => (1, "first words", false),
+            2 => (2, "second words", true),
+            _ => return Ok(Vec::new()),
+        };
+        Ok(vec![kotoha_core::domain::TranscriptEvent {
+            utterance_id: UtteranceId(id),
+            speaker_key: self.speaker_key.clone(),
+            text: text.to_owned(),
+            is_final,
+            timestamp_ms,
+        }])
+    }
+
+    fn flush(
+        &mut self,
+        _timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn final_of_another_utterance_resolves_the_open_interim_once() {
+    // Utterance 1 has an open Interim card when the Final of utterance 2 arrives. Its card must
+    // be resolved as skipped right away, before the new final is shown, and only once: it must
+    // not be finalized again from the last interim text when the stream closes.
+    let sink = Arc::new(CollectingSubtitleSink::new());
+    let pipeline = pipeline_with(
+        Arc::new(InterimThenOtherFinalSttEngine),
+        Arc::new(MockTranslator::new("mock", "[ja] ")),
+        sink.clone(),
+    );
+    let stats = pipeline.stats_handle();
+    let (_pipeline, result) = run_with_events(
+        pipeline,
+        vec![connected(1), sine_frame(1, 0), sine_frame(1, 1)],
+    )
+    .await;
+    result.expect("run");
+
+    let entries = sink.entries().await;
+    let stages: Vec<(u64, SubtitleStage)> = entries
+        .iter()
+        .map(|e| (e.utterance_id.0, e.stage))
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            (1, SubtitleStage::Interim),
+            (1, SubtitleStage::TranslationFailed),
+            (2, SubtitleStage::FinalPendingTranslation),
+            (2, SubtitleStage::Translated)
+        ],
+        "the open card is resolved once, before the new final"
+    );
+    assert_eq!(
+        entries[1].failure_reason.as_deref(),
+        Some(TRANSLATION_SKIPPED_REASON)
+    );
+    assert_eq!(entries[1].src_text, "first words");
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.synthesized_finals, 1);
+    assert_eq!(snapshot.translations_skipped, 1);
+    assert_eq!(snapshot.shutdown_timeouts, 0);
+}
