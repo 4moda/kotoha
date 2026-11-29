@@ -735,7 +735,7 @@ pub enum TranslationProviderConfig {
 - **解決タイミング**: `TranslatorFactory` 実装（`HttpTranslatorFactory::with_secret_store`）が**翻訳アダプタ生成の直前**にだけ解決する。`TranslatorManager::switch_provider` はシークレットを含まない設定を渡す。
 - **実装**: `InMemorySecretStore`（テスト・フォールバック用。プロセス内のみで永続化しない）と、読み取り専用の `EnvSecretStore`（`translation.google_cloud.api_key` → `KOTOHA_SECRET_TRANSLATION__GOOGLE_CLOUD__API_KEY`。`.` は `__`、`_` は `_`、英数字は大文字化。この写像は `SecretRef` の文法と合わせて単射で、プレフィクスは大文字・`_` 終端が必須のため任意の環境変数は読めない。CLI と E2E 用）。
 - **OS キーチェーンによる永続化（デスクトップアプリ）**: `app/src-tauri/src/secrets.rs` の `AppSecretStore` が `SecretStore` + `SecretWriter` を実装し、`AppState::new` で DI する。バックエンドは `keyring` v4（既定の `v1` 機能: Windows Credential Manager / macOS Keychain / Linux Secret Service。Linux は `zbus` + `crypto-rust` の純 Rust 実装で、`libdbus` などのシステムパッケージを追加で要求しない）。サービス名は固定の `kotoha`、エントリ名は `SecretRef`（`translation.deepl.api_key` など）で、秘密値 1 件につき 1 エントリ。
-  - 起動時に既知のキー（`ProviderSecretKind` の全キー＋ origin 紐付け）を 1 回だけ読み、以後はライトスルーのキャッシュから読む（`snapshot` のたびにキーチェーンへアクセスしない）。書き込み・削除はキーチェーンに成功してからキャッシュへ反映する。
+  - 起動時に既知のキー（`ProviderSecretKind` の全キー＋ origin 紐付け）を 1 回だけ読み、以後はライトスルーのキャッシュから読む（`snapshot` のたびにキーチェーンへアクセスしない）。書き込み・削除はキーチェーンに成功してからキャッシュへ反映する。非同期の Tauri コマンドからの書き込み・削除は、OS のロック解除ダイアログなどで tokio のワーカーを止めないよう `spawn_blocking` で実行する。
   - **フォールバック**: キーチェーン自体が使えない（ストアがない、アクセス拒否、Secret Service のない Linux など）場合はメモリのみのストアで起動し、`get_app_state` の `settings_notice` に「API キーと GAS URL は保存されず、再起動後に再入力が必要」という固定文言を出す（ログも固定文言のみ）。1 件だけ読めないエントリ（文字コード不正など）は未設定として扱い、永続化は維持する。
   - バックエンドは `KeychainBackend` トレイトで差し替え可能にしてあり、テストはメモリ上の偽実装だけを使う（CI の Linux には D-Bus の Secret Service がないため、実キーチェーンには一切触れない）。
   - エラーとログは固定文言で、秘密値・キーチェーンのプラットフォーム詳細を含めない。`AppSecretStore` の `Debug` は件数と永続化の有無だけを出す。

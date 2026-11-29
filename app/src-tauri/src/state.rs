@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use kotoha_core::application::{GlossaryManager, TranslatorManager};
 use kotoha_core::domain::{
-    default_model_catalog, url_origin, GlossaryProfile, GlossaryRepository, GlossarySettings,
-    LanguageCode, ModelProfile, ProviderSecretKind, Secret, SecretRef, SecretStore, SecretWriter,
-    SubtitleEntry, TranslationProviderConfig, Translator, TranslatorFactory,
+    default_model_catalog, url_origin, CoreError, GlossaryProfile, GlossaryRepository,
+    GlossarySettings, LanguageCode, ModelProfile, ProviderSecretKind, Secret, SecretRef,
+    SecretStore, SecretWriter, SubtitleEntry, TranslationProviderConfig, Translator,
+    TranslatorFactory,
 };
 use kotoha_core::infrastructure::{MockTranslator, TomlGlossaryRepository};
 use kotoha_protocol::resolve_endpoint;
@@ -741,8 +742,8 @@ impl AppState {
         for secret_ref in
             effective_config.secrets_invalidated_by_change_from(&current.translation_provider)
         {
-            self.secret_store
-                .delete(&secret_ref)
+            self.delete_secret(secret_ref)
+                .await
                 .map_err(|err| format!("failed to clear provider secret: {err}"))?;
         }
         next.translation_provider = effective_config.clone();
@@ -876,21 +877,20 @@ impl AppState {
             ));
         }
         for dep in &dependents {
-            self.secret_store
-                .delete(dep)
+            self.delete_secret(dep.clone())
+                .await
                 .map_err(|err| format!("failed to clear dependent secret: {err}"))?;
         }
-        let stored = self
-            .secret_store
-            .set(&secret_ref, secret)
-            .map_err(|err| format!("failed to store secret: {err}"))
-            .and_then(|()| {
-                key_origin.map_or(Ok(()), |origin| {
-                    self.secret_store
-                        .set(&SecretRef::openai_api_key_origin(), Secret::new(origin))
-                        .map_err(|err| format!("failed to store secret: {err}"))
-                })
-            });
+        let mut stored = self
+            .set_secret(secret_ref, secret)
+            .await
+            .map_err(|err| format!("failed to store secret: {err}"));
+        if let (Ok(()), Some(origin)) = (&stored, key_origin) {
+            stored = self
+                .set_secret(SecretRef::openai_api_key_origin(), Secret::new(origin))
+                .await
+                .map_err(|err| format!("failed to store secret: {err}"));
+        }
 
         let result = match stored {
             Ok(()) => self.rebuild_active_provider(&config).await,
@@ -898,20 +898,37 @@ impl AppState {
         };
         if let Err(err) = result {
             // Roll back so an invalid value never replaces a working one.
-            self.restore_secrets(backup);
+            self.restore_secrets(backup).await;
             return Err(err);
         }
         Ok(self.secret_status().await)
     }
 
+    /// Stores a secret off the async runtime: OS keychain calls can block (e.g. an unlock
+    /// prompt), so they run on the blocking thread pool.
+    async fn set_secret(&self, secret_ref: SecretRef, value: Secret) -> Result<(), CoreError> {
+        let store = self.secret_store.clone();
+        spawn_blocking(move || store.set(&secret_ref, value))
+            .await
+            .map_err(|_| secret_task_failed())?
+    }
+
+    /// Deletes a secret off the async runtime (see [`Self::set_secret`]).
+    async fn delete_secret(&self, secret_ref: SecretRef) -> Result<(), CoreError> {
+        let store = self.secret_store.clone();
+        spawn_blocking(move || store.delete(&secret_ref))
+            .await
+            .map_err(|_| secret_task_failed())?
+    }
+
     /// Writes back the previous values of a failed secret update. Failures are logged with a
     /// fixed message (never the value or the key name) and do not stop the remaining entries.
-    fn restore_secrets(&self, backup: Vec<(SecretRef, Option<Secret>)>) {
+    async fn restore_secrets(&self, backup: Vec<(SecretRef, Option<Secret>)>) {
         for (secret_ref, old) in backup {
-            let restored = old.map_or_else(
-                || self.secret_store.delete(&secret_ref),
-                |value| self.secret_store.set(&secret_ref, value),
-            );
+            let restored = match old {
+                Some(value) => self.set_secret(secret_ref, value).await,
+                None => self.delete_secret(secret_ref).await,
+            };
             if restored.is_err() {
                 eprintln!(
                     "warning: failed to restore a previous provider secret after a failed update; \
@@ -927,12 +944,12 @@ impl AppState {
         kind: ProviderSecretKind,
     ) -> Result<SecretStatusDto, String> {
         let _write_tx = self.settings_write_mutex.lock().await;
-        self.secret_store
-            .delete(&kind.secret_ref())
+        self.delete_secret(kind.secret_ref())
+            .await
             .map_err(|err| format!("failed to clear secret: {err}"))?;
         for dep in kind.dependent_refs_to_clear() {
-            self.secret_store
-                .delete(&dep)
+            self.delete_secret(dep)
+                .await
                 .map_err(|err| format!("failed to clear dependent secret: {err}"))?;
         }
         Ok(self.secret_status().await)
@@ -1443,6 +1460,10 @@ pub fn resolve_app_data_dir() -> PathBuf {
     }
 
     PathBuf::from(".kotoha")
+}
+
+fn secret_task_failed() -> CoreError {
+    CoreError::SecretStore("secret store task failed".to_owned())
 }
 
 fn build_composite_factory(
