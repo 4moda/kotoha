@@ -7,7 +7,6 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kotoha_app_lib::bridge::ConnectionStatusMonitor;
 use kotoha_app_lib::state::{
@@ -21,14 +20,7 @@ use kotoha_core::domain::{
     TranslationProviderConfig, UtteranceId,
 };
 use kotoha_setup::{DownloadPhase, DownloadProgress, PluginInstallOutcome};
-use support::{new_state, store_on, FakeKeychain};
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos))
-}
+use support::{new_state, store_on, unique_temp_dir, FakeKeychain};
 
 #[tokio::test]
 async fn app_state_serializes_runtime_snapshot_matching_tauri_bridge_ts() {

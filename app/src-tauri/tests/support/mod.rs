@@ -3,12 +3,31 @@
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kotoha_app_lib::secrets::{AppSecretStore, KeychainBackend, KeychainError};
 use kotoha_app_lib::state::AppState;
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a fresh, empty directory under the system temp dir that no other call (in this or
+/// any other test process) can obtain. Uniqueness comes from the process id plus a process-wide
+/// counter, and `create_dir` fails when the directory already exists, so two parallel tests can
+/// never share a data directory (clock-based names collide on coarse Windows clocks).
+pub fn unique_temp_dir(prefix: &str) -> PathBuf {
+    loop {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
+        let created = std::fs::create_dir(&dir);
+        if matches!(&created, Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists) {
+            continue;
+        }
+        created.expect("the unique test directory can be created");
+        return dir;
+    }
+}
 
 /// In-memory stand-in for the OS keychain. Clones of the `Arc` share the entries, so a second
 /// `AppState` built on the same fake behaves like a restart with a persistent keychain.
