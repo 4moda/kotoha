@@ -105,9 +105,10 @@
 //!
 //! Whenever a stream is dropped while an utterance is still open (idle timeout, STT error or
 //! panic), the last interim text is emitted as the utterance's final card so that no card stays
-//! stuck in [`SubtitleStage::Interim`]. If a speaker's `Interim` card of a new utterance arrives
-//! while the card of an earlier one is still open (its final was lost, e.g. in a worker panic),
-//! the earlier card is reported as skipped first.
+//! stuck in [`SubtitleStage::Interim`]. If a speaker's `Interim` or final card of a new
+//! utterance arrives while the card of an earlier one is still open (its final was lost, e.g. in
+//! a worker panic, or the recognizer moved on to a new utterance without one), the earlier card
+//! is reported as skipped first; it stays tracked until that report has been emitted.
 //!
 //! Non-fatal errors are counted in [`PipelineStats`] and logged with `tracing` using only fixed
 //! messages, error kinds ([`CoreError::kind`]) and speaker identifiers, never adapter messages
@@ -451,26 +452,36 @@ impl SourceGate {
         }
     }
 
-    /// Records that `entry` (an `Interim` card) is now the open card of its speaker.
+    /// Returns the open `Interim` card of `speaker_key` if it belongs to an utterance other than
+    /// `utterance_id`, without forgetting it.
     ///
-    /// Returns the speaker's previous open card if it belongs to another utterance: that
-    /// utterance never got a final card (for example its recognizer state was lost in a panic),
-    /// so the caller must resolve it, or nothing would ever take it off the screen.
-    fn open_interim(&mut self, entry: &SubtitleEntry) -> Option<SubtitleEntry> {
+    /// Such an utterance will never get a final card (its final was lost, for example in a
+    /// recognizer panic, or the recognizer moved on to another utterance), so the caller must
+    /// report it as skipped, or nothing would ever take it off the screen. The card stays tracked
+    /// until the caller has finished that report and calls [`Self::open_interim`] or
+    /// [`Self::settle_interim`] (see [`SpeakerWorker::publish`]).
+    fn superseded_interim(
+        &self,
+        speaker_key: &SpeakerKey,
+        utterance_id: UtteranceId,
+    ) -> Option<SubtitleEntry> {
         self.open_interims
-            .insert(entry.speaker_key.clone(), entry.clone())
-            .filter(|previous| previous.utterance_id != entry.utterance_id)
+            .get(speaker_key)
+            .filter(|open| open.utterance_id != utterance_id)
+            .cloned()
     }
 
-    /// Forgets the open `Interim` card of `utterance_id`, which has just got its final card.
-    fn settle_interim(&mut self, speaker_key: &SpeakerKey, utterance_id: UtteranceId) {
-        if self
-            .open_interims
-            .get(speaker_key)
-            .is_some_and(|open| open.utterance_id == utterance_id)
-        {
-            self.open_interims.remove(speaker_key);
-        }
+    /// Records that `entry` (an `Interim` card) is now the open card of its speaker, replacing
+    /// the previous one.
+    fn open_interim(&mut self, entry: &SubtitleEntry) {
+        self.open_interims
+            .insert(entry.speaker_key.clone(), entry.clone());
+    }
+
+    /// Forgets the open `Interim` card of `speaker_key`: either it is the card of the utterance
+    /// that has just got its final card, or it was already reported as superseded.
+    fn settle_interim(&mut self, speaker_key: &SpeakerKey) {
+        self.open_interims.remove(speaker_key);
     }
 
     fn reset(&mut self) {
@@ -1246,13 +1257,10 @@ impl SpeakerRecognizer {
     fn track(&mut self, events: Vec<TranscriptEvent>, out: &mut Vec<TranscriptEvent>) {
         for event in events {
             if event.is_final {
-                if self
-                    .open_utterance
-                    .as_ref()
-                    .is_some_and(|open| open.utterance_id == event.utterance_id)
-                {
-                    self.open_utterance = None;
-                }
+                // A final of another utterance means the stream has moved on: the open one will
+                // never get its own final, and the gate reports its card as skipped (see
+                // `SourceGate::superseded_interim`), so it must not be finalized again later.
+                self.open_utterance = None;
             } else {
                 self.open_utterance = Some(event.clone());
             }
@@ -1427,6 +1435,22 @@ impl SpeakerWorker {
     ///    normally; its result is emitted under the same gate, so after the pending card.
     /// 3. If the dispatcher has stopped (its receiver is closed), `reserve()` fails and the final
     ///    is reported as skipped right away instead of being shown as pending.
+    /// 4. If the speaker's open `Interim` card belongs to another utterance (an Interim or a
+    ///    Final of a new utterance arrives while an earlier one never got its final), that card
+    ///    is reported as skipped under the gate, before `reserve_seq`. Only once that emit has
+    ///    returned does the gate stop tracking it and, for an Interim, start tracking the new
+    ///    card, with no `.await` between that and the emit of the new card. So whatever `.await`
+    ///    the worker is aborted at, [`SourceGate::fence`] reports exactly the cards that may be on
+    ///    screen:
+    ///    - waiting for the gate, or inside the skip emit: nothing has changed, so the earlier
+    ///      card is still tracked and is reported (again, if the sink had already shown the
+    ///      skip; the report is idempotent), and the new card, not handed to the sink yet, is
+    ///      not;
+    ///    - inside the emit of the new card: the earlier card is resolved, and a new Interim card
+    ///      is tracked and reported (a new Final is resolved through its job, as in step 2).
+    ///
+    ///    Aborted inside the skip emit on the Final path, the reserved permit is dropped unused,
+    ///    so neither a job nor a pending card exists for that final, as in step 1.
     ///
     /// Takes `&mut self` only so that the future is `Send`: `&Self` is not, because the owned
     /// `SttStream` is `Send` but not `Sync`.
@@ -1466,9 +1490,10 @@ impl SpeakerWorker {
                 failure_reason: None,
                 timestamp_ms: event.timestamp_ms,
             };
-            if event.is_final {
-                gate.settle_interim(&event.speaker_key, event.utterance_id);
-            } else if let Some(superseded) = gate.open_interim(&entry) {
+            // Before `reserve_seq`, and tracked until emitted: see step 4 above.
+            if let Some(superseded) =
+                gate.superseded_interim(&event.speaker_key, event.utterance_id)
+            {
                 tracing::info!(
                     utterance_id = superseded.utterance_id.0,
                     "interim card superseded without a final; resolved as skipped"
@@ -1479,6 +1504,12 @@ impl SpeakerWorker {
                     &deps.stats,
                 )
                 .await;
+            }
+            // No `.await` from here until the emit of `entry` starts.
+            if event.is_final {
+                gate.settle_interim(&event.speaker_key);
+            } else {
+                gate.open_interim(&entry);
             }
             match permit {
                 None => {}
@@ -1990,5 +2021,264 @@ mod tests {
             Some(TRANSLATION_SKIPPED_REASON)
         );
         assert_eq!(stats.snapshot().translations_skipped, 1);
+    }
+
+    /// Collecting sink that, for the first entry matching `hang_on` (utterance, stage), sets
+    /// `hung` and never returns, without recording that entry (so the test models an emit that
+    /// was handed to the sink but has not shown anything yet).
+    struct HangingSink {
+        inner: CollectingSubtitleSink,
+        hang_on: Option<(UtteranceId, SubtitleStage)>,
+        hung: AtomicBool,
+    }
+
+    impl HangingSink {
+        fn new(hang_on: Option<(UtteranceId, SubtitleStage)>) -> Arc<Self> {
+            Arc::new(Self {
+                inner: CollectingSubtitleSink::new(),
+                hang_on,
+                hung: AtomicBool::new(false),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SubtitleSink for HangingSink {
+        async fn emit(&self, entry: SubtitleEntry) -> Result<(), CoreError> {
+            if self.hang_on == Some((entry.utterance_id, entry.stage))
+                && !self.hung.swap(true, Ordering::SeqCst)
+            {
+                std::future::pending::<()>().await;
+            }
+            self.inner.emit(entry).await
+        }
+    }
+
+    const JOB_CAPACITY: usize = 4;
+
+    fn speaker_key() -> SpeakerKey {
+        SpeakerKey::new("mumble", 1)
+    }
+
+    fn interim_card(id: u64) -> SubtitleEntry {
+        SubtitleEntry {
+            utterance_id: UtteranceId(id),
+            speaker_key: speaker_key(),
+            speaker_name: "speaker".to_owned(),
+            speaker_color: "#000000".to_owned(),
+            src_text: "first words".to_owned(),
+            translated_text: None,
+            stage: SubtitleStage::Interim,
+            failure_reason: None,
+            timestamp_ms: 0,
+        }
+    }
+
+    fn transcript(id: u64, is_final: bool) -> TranscriptEvent {
+        TranscriptEvent {
+            utterance_id: UtteranceId(id),
+            speaker_key: speaker_key(),
+            text: "second words".to_owned(),
+            is_final,
+            timestamp_ms: 10,
+        }
+    }
+
+    /// A worker of a source whose speaker has the `Interim` card of utterance 1 open.
+    async fn worker_with_open_interim(
+        sink: Arc<dyn SubtitleSink>,
+    ) -> (
+        SpeakerWorker,
+        mpsc::Receiver<TranslationJob>,
+        PipelineStatsHandle,
+    ) {
+        let stats = PipelineStatsHandle::default();
+        let (jobs, rx) = mpsc::channel(JOB_CAPACITY);
+        let source = Arc::new(SourceShared {
+            epoch: AtomicU64::new(0),
+            gate: Mutex::new(SourceGate::new(ContextWindow::new(8))),
+        });
+        source.gate.lock().await.open_interim(&interim_card(1));
+        let worker = SpeakerWorker {
+            speaker_key: speaker_key(),
+            speaker_name: "speaker".to_owned(),
+            speaker_color: "#000000".to_owned(),
+            epoch: 0,
+            source,
+            discarded: Arc::new(AtomicBool::new(false)),
+            deps: Arc::new(WorkerDeps {
+                src_lang: LanguageCode::new("en").unwrap(),
+                tgt_lang: LanguageCode::new("ja").unwrap(),
+                stt_engine: Arc::new(crate::infrastructure::MockSttEngine::new(0.005, 1)),
+                sink,
+                resampler_factory: crate::infrastructure::AudioPreprocessor::resampler_factory(),
+                pre_filter: PreFilter::default(),
+                stats: stats.clone(),
+                clock: Clock::default(),
+                idle_timeout: Duration::from_secs(10),
+                jobs,
+            }),
+            recognizer: None,
+        };
+        (worker, rx, stats)
+    }
+
+    /// Publishes `event` on a task that is aborted once the sink has entered its hanging emit,
+    /// and returns the worker's source and what the shutdown fence reports for it.
+    async fn abort_inside_hanging_emit(
+        worker: SpeakerWorker,
+        sink: &HangingSink,
+        event: TranscriptEvent,
+    ) -> (Arc<SourceShared>, Vec<SubtitleEntry>) {
+        let source = Arc::clone(&worker.source);
+        let task = tokio::spawn(async move {
+            let mut worker = worker;
+            worker.publish(vec![event]).await;
+        });
+        while !sink.hung.load(Ordering::SeqCst) {
+            assert!(
+                !task.is_finished(),
+                "the worker finished without entering the hanging emit"
+            );
+            tokio::task::yield_now().await;
+        }
+        task.abort();
+        assert!(
+            task.await.unwrap_err().is_cancelled(),
+            "the worker was aborted inside the emit"
+        );
+        let fenced = source.gate.lock().await.fence();
+        (source, fenced)
+    }
+
+    fn ids(entries: &[SubtitleEntry]) -> Vec<(u64, SubtitleStage)> {
+        entries
+            .iter()
+            .map(|e| (e.utterance_id.0, e.stage))
+            .collect()
+    }
+
+    /// Aborted while it waits for the gate, the worker has changed nothing: only the card on
+    /// screen (utterance 1) is reported by the fence (#71).
+    #[tokio::test]
+    async fn worker_aborted_before_reporting_a_superseded_interim_leaves_it_tracked() {
+        let sink = HangingSink::new(None);
+        let (worker, _rx, _stats) = worker_with_open_interim(sink.clone()).await;
+        let source = Arc::clone(&worker.source);
+        let held = source.gate.lock().await;
+        let task = tokio::spawn(async move {
+            let mut worker = worker;
+            worker.publish(vec![transcript(2, false)]).await;
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished(), "the worker waits for the gate");
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        drop(held);
+
+        assert!(sink.inner.entries().await.is_empty(), "nothing was emitted");
+        assert_eq!(
+            ids(&source.gate.lock().await.fence()),
+            vec![(1, SubtitleStage::Interim)],
+            "the fence reports the card on screen"
+        );
+    }
+
+    /// Aborted inside the skip emit of the superseded card, the worker must leave that card
+    /// tracked, and must not have started tracking the new Interim, which was never handed to
+    /// the sink (#71).
+    #[tokio::test]
+    async fn worker_aborted_while_reporting_a_superseded_interim_keeps_it_tracked() {
+        let sink = HangingSink::new(Some((UtteranceId(1), SubtitleStage::TranslationFailed)));
+        let (worker, _rx, _stats) = worker_with_open_interim(sink.clone()).await;
+        let (_source, fenced) =
+            abort_inside_hanging_emit(worker, &sink, transcript(2, false)).await;
+
+        assert!(
+            sink.inner.entries().await.is_empty(),
+            "the new Interim card was never emitted"
+        );
+        assert_eq!(
+            ids(&fenced),
+            vec![(1, SubtitleStage::Interim)],
+            "the fence reports the superseded card, and not the new one"
+        );
+    }
+
+    /// Aborted inside the emit of the new Interim card, the superseded card is resolved and the
+    /// new one, which the sink may be showing, is tracked (#71).
+    #[tokio::test]
+    async fn worker_aborted_while_emitting_the_new_interim_tracks_only_the_new_card() {
+        let sink = HangingSink::new(Some((UtteranceId(2), SubtitleStage::Interim)));
+        let (worker, _rx, stats) = worker_with_open_interim(sink.clone()).await;
+        let (_source, fenced) =
+            abort_inside_hanging_emit(worker, &sink, transcript(2, false)).await;
+
+        assert_eq!(
+            ids(&sink.inner.entries().await),
+            vec![(1, SubtitleStage::TranslationFailed)],
+            "the superseded card was resolved"
+        );
+        assert_eq!(
+            ids(&fenced),
+            vec![(2, SubtitleStage::Interim)],
+            "the fence reports only the new card"
+        );
+        assert_eq!(stats.snapshot().translations_skipped, 1);
+    }
+
+    /// A Final of another utterance resolves the speaker's open Interim card as skipped before
+    /// its own pending card, and the final still gets its job (#71).
+    #[tokio::test]
+    async fn final_of_another_utterance_resolves_the_open_interim_as_skipped() {
+        let sink = HangingSink::new(None);
+        let (mut worker, mut rx, stats) = worker_with_open_interim(sink.clone()).await;
+        worker.publish(vec![transcript(2, true)]).await;
+
+        let entries = sink.inner.entries().await;
+        assert_eq!(
+            ids(&entries),
+            vec![
+                (1, SubtitleStage::TranslationFailed),
+                (2, SubtitleStage::FinalPendingTranslation)
+            ],
+            "the open card is resolved before the new final is shown"
+        );
+        assert_eq!(
+            entries[0].failure_reason.as_deref(),
+            Some(TRANSLATION_SKIPPED_REASON)
+        );
+        assert_eq!(entries[0].src_text, "first words");
+        let job = rx.try_recv().expect("the final was sent to translation");
+        assert_eq!(job.req.utterance_id, UtteranceId(2));
+        assert_eq!(job.seq, 0);
+        assert!(
+            worker.source.gate.lock().await.fence().is_empty(),
+            "no card is left open"
+        );
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.translations_skipped, 1);
+        assert_eq!(snapshot.synthesized_finals, 1);
+    }
+
+    /// Aborted inside the skip emit on the Final path, the worker has sent no job and reserved no
+    /// sequence number (its permit is released), and the open card is still reported (#71).
+    #[tokio::test]
+    async fn worker_aborted_while_reporting_the_open_interim_of_a_final_sends_no_job() {
+        let sink = HangingSink::new(Some((UtteranceId(1), SubtitleStage::TranslationFailed)));
+        let (worker, mut rx, _stats) = worker_with_open_interim(sink.clone()).await;
+        let jobs = worker.deps.jobs.clone();
+        let (_source, fenced) = abort_inside_hanging_emit(worker, &sink, transcript(2, true)).await;
+
+        assert!(sink.inner.entries().await.is_empty(), "nothing was shown");
+        assert!(rx.try_recv().is_err(), "no job was sent");
+        assert_eq!(jobs.capacity(), JOB_CAPACITY, "the permit was released");
+        assert_eq!(
+            ids(&fenced),
+            vec![(1, SubtitleStage::Interim)],
+            "the fence reports the card on screen"
+        );
     }
 }
