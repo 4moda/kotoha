@@ -123,9 +123,13 @@ async fn glossary_manager_priority_merge_and_hot_reload_syncs_pipeline_and_stt()
         "Squad".to_owned(),
         "Fleet".to_owned(),
     ]);
-    mgr.reload_dir_and_sync_pipeline(&repo, &temp_dir, &mut pipeline)
-        .await
-        .expect("reload_dir_and_sync_pipeline");
+    mgr.reload_dir_and_sync_pipeline(
+        Arc::new(TomlGlossaryRepository::new()),
+        &temp_dir,
+        &mut pipeline,
+    )
+    .await
+    .expect("reload_dir_and_sync_pipeline");
 
     assert_eq!(
         pipeline
@@ -237,4 +241,40 @@ async fn glossary_manager_priority_merge_and_hot_reload_syncs_pipeline_and_stt()
 
     let _ = std::fs::remove_dir_all(&temp_dir);
     let _ = std::fs::remove_dir_all(&custom_dir);
+}
+
+#[test]
+fn glossary_profile_names_are_unique_per_language_pair() {
+    let dir = std::env::temp_dir().join(format!("kotoha_glossary_pair_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("01_en_ja.toml"),
+        "name = \"eve-online\"\nsrc_lang = \"en\"\ntgt_lang = \"ja\"\n[terms]\n\"Ferox\" = \"フェロックス\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("02_ja_en.toml"),
+        "name = \"eve-online\"\nsrc_lang = \"ja\"\ntgt_lang = \"en\"\n[terms]\n\"フェロックス\" = \"Ferox\"\n",
+    )
+    .unwrap();
+
+    let repo = TomlGlossaryRepository::new();
+    let en = LanguageCode::new("en").unwrap();
+    let ja = LanguageCode::new("ja").unwrap();
+    let mut mgr = GlossaryManager::new(en, ja);
+    mgr.load_from_dir(&repo, &dir)
+        .expect("same name with different language pairs must load");
+    assert_eq!(mgr.profiles().len(), 2);
+
+    std::fs::write(
+        dir.join("03_dup.toml"),
+        "name = \"eve-online\"\nsrc_lang = \"en\"\ntgt_lang = \"ja\"\n[terms]\n\"X\" = \"Y\"\n",
+    )
+    .unwrap();
+    assert!(
+        matches!(mgr.load_from_dir(&repo, &dir), Err(CoreError::Glossary(_))),
+        "duplicate name for the same language pair must fail"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

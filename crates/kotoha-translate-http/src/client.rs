@@ -151,7 +151,7 @@ pub fn validate_http_url(
     }
     if parsed.query().is_some() {
         return Err(CoreError::NotConfigured(format!(
-            "{label} must not contain a query string (?query)"
+            "{label} must not contain a query string (?query); put credentials in headers or the secret store, not in the URL"
         )));
     }
     if parsed.fragment().is_some() {
