@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kotoha_core::domain::{
-    CoreError, LanguageCode, SpeakerKey, TranslateContext, TranslationRequest, UtteranceId,
+    CoreError, LanguageCode, ModelFile, SpeakerKey, TranslateContext, TranslationRequest,
+    UtteranceId,
 };
 use kotoha_translate_local::{
     compute_file_sha256_hex, LocalNmtBackend, LocalNmtBackendLoader, LocalTranslateParams,
@@ -118,6 +119,16 @@ pub fn create_model_dir(
         _ => {}
     }
     compute_file_sha256_hex(&model_bin).expect("compute sha256")
+}
+
+/// Manifest file list containing only `model.bin` with the given digest.
+pub fn model_bin_only(sha256: &str) -> Vec<ModelFile> {
+    vec![ModelFile {
+        path: "model.bin".to_owned(),
+        url: "https://example.com/model.bin".to_owned(),
+        size_bytes: None,
+        sha256: sha256.to_owned(),
+    }]
 }
 
 pub fn sample_request(text: &str, src: &str, tgt: &str) -> TranslationRequest {

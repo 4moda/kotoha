@@ -1,6 +1,5 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
-import { getDeterministicSpeakerColor } from '../data/modelCatalog';
 import type { OverlayDisplayOptions, SubtitleEntry } from '../types/kotoha';
 import { SubtitleOverlay } from './SubtitleOverlay';
 
@@ -17,7 +16,7 @@ const sampleEntries: SubtitleEntry[] = [
     utterance_id: 101,
     speaker_key: { source: 'mumble', user_id: 12 },
     speaker_name: 'Alex',
-    speaker_color: getDeterministicSpeakerColor({ source: 'mumble', user_id: 12 }),
+    speaker_color: '#38BDF8',
     src_text: 'Push mid together in ten seconds, watch the flank.',
     translated_text: '10秒後に一緒にミッドを押し上げよう、横からの奇襲に注意して。',
     stage: 'translated',
@@ -27,7 +26,7 @@ const sampleEntries: SubtitleEntry[] = [
     utterance_id: 102,
     speaker_key: { source: 'mumble', user_id: 27 },
     speaker_name: 'Mina',
-    speaker_color: getDeterministicSpeakerColor({ source: 'mumble', user_id: 27 }),
+    speaker_color: '#FBBF24',
     src_text: 'Copy that, smoking stairs now and rotating behind you.',
     translated_text: null,
     stage: 'final_pending_translation',
@@ -37,7 +36,7 @@ const sampleEntries: SubtitleEntry[] = [
     utterance_id: 103,
     speaker_key: { source: 'mumble', user_id: 41 },
     speaker_name: 'Ren',
-    speaker_color: '',
+    speaker_color: '#34D399',
     src_text: 'Hold on, reloading my...',
     translated_text: null,
     stage: 'interim',
@@ -78,16 +77,14 @@ describe('SubtitleOverlay', () => {
     expect(within(interimEntry).getByText('Interim STT')).toBeInTheDocument();
     expect(within(interimEntry).getByText('Hold on, reloading my...')).toBeInTheDocument();
 
-    const expectedAlexColor = getDeterministicSpeakerColor({ source: 'mumble', user_id: 12 });
+    // Colours come verbatim from `speaker_color` (computed by Rust); the UI never derives them.
     const alexBadge = screen.getByTestId('speaker-badge-101');
     expect(alexBadge).toHaveTextContent('Alex');
-    expect(alexBadge).toHaveStyle({ borderColor: expectedAlexColor });
+    expect(alexBadge).toHaveStyle({ borderColor: '#38BDF8' });
 
-    // Falls back to deterministic color when entry.speaker_color is empty
-    const expectedRenColor = getDeterministicSpeakerColor({ source: 'mumble', user_id: 41 });
     const renBadge = screen.getByTestId('speaker-badge-103');
     expect(renBadge).toHaveTextContent('Ren');
-    expect(renBadge).toHaveStyle({ borderColor: expectedRenColor });
+    expect(renBadge).toHaveStyle({ borderColor: '#34D399' });
   });
 
   it('renders translation_failed cards with source text and 翻訳失敗 label', () => {

@@ -18,6 +18,10 @@ fn domain_error_scope_classifies_each_variant() {
             ErrorScope::Utterance,
         ),
         (
+            CoreError::InvalidModelCatalog("x".into()),
+            ErrorScope::Utterance,
+        ),
+        (
             CoreError::InvalidLanguageCode("x".into()),
             ErrorScope::Utterance,
         ),

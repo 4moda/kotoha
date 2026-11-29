@@ -1,77 +1,38 @@
+import catalogManifestJson from '../../../../crates/kotoha-core/assets/model-catalog.json';
 import type {
   ComputeDevice,
+  ModelCatalogManifest,
   ModelProfile,
-  SpeakerKey,
   TranslationProviderConfig,
   TranslationProviderType,
 } from '../types/kotoha';
 
-export const MODEL_CATALOG: readonly ModelProfile[] = [
-  {
-    model_id: 'fugumt-en-ja-int8',
-    display_name: 'FuguMT EN->JA (CPU Fast INT8)',
-    backend: 'c_translate2',
-    supported_langs: ['en->ja'],
-    recommended_device: 'cpu',
-    supported_devices: ['auto', 'cpu', 'cuda'],
-    compute_type: 'int8',
-    size_mb: 200,
-    license: 'CC-BY-SA-4.0',
-    license_caution: 'commercial_ok',
-    summary:
-      'Ultra-low-latency CPU-friendly English-to-Japanese default NMT model (tens of ms per utterance).',
-    sha256: 'pending-release-manifest',
-    download_url: 'https://huggingface.co/kotoha-models/fugumt-en-ja-ct2-int8',
-  },
-  {
-    model_id: 'opus-mt-en-ja-int8',
-    display_name: 'OPUS-MT EN->JA (CPU Permissive INT8)',
-    backend: 'c_translate2',
-    supported_langs: ['en->ja'],
-    recommended_device: 'cpu',
-    supported_devices: ['auto', 'cpu', 'cuda'],
-    compute_type: 'int8',
-    size_mb: 150,
-    license: 'CC-BY-4.0',
-    license_caution: 'commercial_ok',
-    summary:
-      'Compact Helsinki-NLP model with permissive CC-BY-4.0 attribution terms for CPU execution.',
-    sha256: 'pending-release-manifest',
-    download_url: 'https://huggingface.co/kotoha-models/opus-mt-en-ja-ct2-int8',
-  },
-  {
-    model_id: 'nllb-200-distilled-600m-int8',
-    display_name: 'NLLB-200 Distilled 600M (Multilingual INT8, Non-Commercial)',
-    backend: 'c_translate2',
-    supported_langs: ['multilingual'],
-    recommended_device: 'auto',
-    supported_devices: ['auto', 'cpu', 'cuda'],
-    compute_type: 'int8',
-    size_mb: 650,
-    license: 'CC-BY-NC-4.0',
-    license_caution: 'non_commercial',
-    summary:
-      '200-language distilled NMT model balanced for CPU or CUDA GPU. Non-commercial license only.',
-    sha256: 'pending-release-manifest',
-    download_url: 'https://huggingface.co/kotoha-models/nllb-200-distilled-600m-ct2-int8',
-  },
-  {
-    model_id: 'nllb-200-1.3b-fp16',
-    display_name: 'NLLB-200 1.3B (High-Accuracy GPU FP16, Non-Commercial)',
-    backend: 'c_translate2',
-    supported_langs: ['multilingual'],
-    recommended_device: 'cuda',
-    supported_devices: ['auto', 'cuda', 'cpu'],
-    compute_type: 'float16',
-    size_mb: 2600,
-    license: 'CC-BY-NC-4.0',
-    license_caution: 'non_commercial',
-    summary:
-      'High-accuracy 200-language NMT for CUDA GPUs (4GB+ VRAM recommended). Non-commercial license only.',
-    sha256: 'pending-release-manifest',
-    download_url: 'https://huggingface.co/kotoha-models/nllb-200-1.3b-ct2-fp16',
-  },
-] as const;
+/** Placeholder digest carried by manifest files whose release artifacts are not hosted yet. */
+export const PENDING_RELEASE_MANIFEST_SHA256 = 'pending-release-manifest';
+
+/**
+ * The built-in model catalog manifest — the very file Rust embeds with `include_str!`
+ * (`crates/kotoha-core/assets/model-catalog.json`). Rust validates it in
+ * `domain_model_catalog_test`; inside Tauri the UI uses `AppRuntimeState.model_catalog` instead,
+ * so this copy only feeds the browser demo / mock bridge and tests.
+ */
+export const BUNDLED_MODEL_CATALOG_MANIFEST =
+  catalogManifestJson as unknown as ModelCatalogManifest;
+
+export const BUNDLED_MODEL_CATALOG: readonly ModelProfile[] = BUNDLED_MODEL_CATALOG_MANIFEST.models;
+
+/** Looks up `modelId`, falling back to the first catalog entry (`undefined` for an empty catalog). */
+export function findModelProfile(
+  catalog: readonly ModelProfile[],
+  modelId: string,
+): ModelProfile | undefined {
+  return catalog.find((profile) => profile.model_id === modelId) ?? catalog[0];
+}
+
+/** `true` while any file of `profile` still carries the pending SHA-256 placeholder. */
+export function hasPendingHashes(profile: ModelProfile): boolean {
+  return profile.files.some((file) => file.sha256 === PENDING_RELEASE_MANIFEST_SHA256);
+}
 
 export const COMPUTE_DEVICES: ReadonlyArray<{
   value: ComputeDevice;
@@ -128,12 +89,6 @@ export const PROVIDER_METADATA: ReadonlyArray<{
   },
 ];
 
-export function findModelProfile(modelId: string): ModelProfile {
-  return (
-    MODEL_CATALOG.find((profile) => profile.model_id === modelId) ?? MODEL_CATALOG[0]!
-  );
-}
-
 export function createDefaultProviderConfig(
   type: TranslationProviderType,
 ): TranslationProviderConfig {
@@ -175,51 +130,4 @@ export function createDefaultProviderConfig(
         prefix: '[ja] ',
       };
   }
-}
-
-export const SPEAKER_COLOR_PALETTE = [
-  '#38BDF8', // sky
-  '#34D399', // emerald
-  '#F472B6', // pink
-  '#FBBF24', // amber
-  '#A78BFA', // violet
-  '#FB7185', // rose
-  '#2DD4BF', // teal
-  '#60A5FA', // blue
-  '#F97316', // orange
-  '#4ADE80', // green
-  '#E879F9', // fuchsia
-  '#FACC15', // yellow
-] as const;
-
-const FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325n;
-const FNV1A_64_PRIME = 0x0100000001b3n;
-const UINT64_MASK = 0xffffffffffffffffn;
-const utf8Encoder = new TextEncoder();
-
-/**
- * Computes the exact deterministic speaker color (`#RRGGBB`) matching
- * `SpeakerKey::color_hex()` in `crates/kotoha-core/src/domain/entities.rs`.
- */
-export function getDeterministicSpeakerColor(speakerKey: SpeakerKey): string {
-  let hash = FNV1A_64_OFFSET_BASIS;
-  const sourceBytes = utf8Encoder.encode(speakerKey.source);
-
-  for (const byte of sourceBytes) {
-    hash ^= BigInt(byte);
-    hash = (hash * FNV1A_64_PRIME) & UINT64_MASK;
-  }
-
-  hash ^= 0xffn;
-  hash = (hash * FNV1A_64_PRIME) & UINT64_MASK;
-
-  const userId = speakerKey.user_id >>> 0;
-  for (let shift = 0; shift < 32; shift += 8) {
-    const byte = (userId >>> shift) & 0xff;
-    hash ^= BigInt(byte);
-    hash = (hash * FNV1A_64_PRIME) & UINT64_MASK;
-  }
-
-  const index = Number(hash % BigInt(SPEAKER_COLOR_PALETTE.length));
-  return SPEAKER_COLOR_PALETTE[index] ?? SPEAKER_COLOR_PALETTE[0];
 }

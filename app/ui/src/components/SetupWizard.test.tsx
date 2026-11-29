@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { BUNDLED_MODEL_CATALOG } from '../data/modelCatalog';
 import { SetupWizard } from './SetupWizard';
 import type {
   ConnectionStatus,
@@ -62,6 +63,7 @@ describe('SetupWizard', () => {
         detectedMumblePaths={['C:\\Users\\user\\AppData\\Roaming\\Mumble\\Mumble\\Plugins']}
         isFlatpakMumble={false}
         connection={waitingConnection}
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         selectedModelId="fugumt-en-ja-int8"
         downloadProgress={null}
         wizardCompleted={false}
@@ -121,6 +123,7 @@ describe('SetupWizard', () => {
         detectedMumblePaths={['~/.local/share/Mumble/Mumble/Plugins']}
         isFlatpakMumble={true}
         connection={waitingConnection}
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         selectedModelId="fugumt-en-ja-int8"
         downloadProgress={{
           model_id: 'nllb-200-distilled-600m-int8',
@@ -158,6 +161,7 @@ describe('SetupWizard', () => {
         detectedMumblePaths={['~/.local/share/Mumble/Mumble/Plugins']}
         isFlatpakMumble={true}
         connection={waitingConnection}
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         selectedModelId="nllb-200-distilled-600m-int8"
         downloadProgress={{
           model_id: 'nllb-200-distilled-600m-int8',
@@ -190,6 +194,7 @@ describe('SetupWizard', () => {
         detectedMumblePaths={[]}
         isFlatpakMumble={false}
         connection={waitingConnection}
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         selectedModelId="fugumt-en-ja-int8"
         downloadProgress={null}
         wizardCompleted={false}
@@ -210,6 +215,7 @@ describe('SetupWizard', () => {
         detectedMumblePaths={[]}
         isFlatpakMumble={false}
         connection={connectedStatus}
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         selectedModelId="fugumt-en-ja-int8"
         downloadProgress={null}
         wizardCompleted={false}
@@ -265,6 +271,7 @@ describe('SetupWizard', () => {
         detectedMumblePaths={['~/.local/share/Mumble/Mumble/Plugins']}
         isFlatpakMumble={false}
         connection={connectedStatus}
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         selectedModelId="fugumt-en-ja-int8"
         downloadProgress={null}
         wizardCompleted={false}
@@ -304,6 +311,7 @@ describe('SetupWizard', () => {
         detectedMumblePaths={['~/.local/share/Mumble/Mumble/Plugins']}
         isFlatpakMumble={false}
         connection={connectedStatus}
+        modelCatalog={BUNDLED_MODEL_CATALOG}
         selectedModelId="fugumt-en-ja-int8"
         downloadProgress={{
           model_id: 'fugumt-en-ja-int8',

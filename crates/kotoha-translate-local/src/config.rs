@@ -5,7 +5,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use kotoha_core::domain::{
-    default_model_catalog, ComputeDevice, CoreError, ModelBackend, ModelProfile,
+    default_model_catalog, validate_model_file_path, ComputeDevice, CoreError, ModelBackend,
+    ModelProfile,
 };
 use sha2::{Digest, Sha256};
 
@@ -74,7 +75,7 @@ pub struct LocalNmtConfig {
     pub device: ComputeDevice,
     /// Worker/intra-op thread count (`0` = automatic).
     pub threads: usize,
-    /// Whether to verify `model.bin` SHA-256 against [`ModelProfile::sha256`].
+    /// Whether to verify every manifest file against [`ModelProfile::files`] SHA-256 digests.
     pub verify_sha256: bool,
 }
 
@@ -285,6 +286,42 @@ pub fn compute_file_sha256_hex(path: &Path) -> Result<String, CoreError> {
 
     let digest = hasher.finalize();
     Ok(bytes_to_lower_hex(&digest))
+}
+
+/// Verifies every file listed in [`ModelProfile::files`] inside `model_dir` (size first when
+/// known, then SHA-256). Files still carrying the pending placeholder digest are refused.
+pub fn verify_model_files(model_dir: &Path, profile: &ModelProfile) -> Result<(), CoreError> {
+    if profile.files.is_empty() {
+        return Err(CoreError::NotConfigured(format!(
+            "model profile '{}' lists no files to verify",
+            profile.model_id
+        )));
+    }
+    for file in &profile.files {
+        validate_model_file_path(&file.path)?;
+        let path = file
+            .path
+            .split('/')
+            .fold(model_dir.to_path_buf(), |acc, part| acc.join(part));
+        if let Some(expected) = file.size_bytes {
+            let actual = std::fs::metadata(&path)
+                .map_err(|err| {
+                    CoreError::NotConfigured(format!(
+                        "local NMT model file missing ('{}'): {err}",
+                        path.display()
+                    ))
+                })?
+                .len();
+            if actual != expected {
+                return Err(CoreError::Translation(format!(
+                    "size verification failed for '{}': expected {expected} bytes, got {actual}",
+                    path.display()
+                )));
+            }
+        }
+        verify_file_sha256(&path, &file.sha256)?;
+    }
+    Ok(())
 }
 
 /// Verifies `model_bin` against `expected_sha256` (case-insensitive 64-hex-char SHA-256 digest).

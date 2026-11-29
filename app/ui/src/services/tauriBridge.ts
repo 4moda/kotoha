@@ -1,7 +1,7 @@
 import {
+  BUNDLED_MODEL_CATALOG,
   createDefaultProviderConfig,
   findModelProfile,
-  getDeterministicSpeakerColor,
 } from '../data/modelCatalog';
 import type {
   AppRuntimeState,
@@ -10,12 +10,15 @@ import type {
   GlossaryProfileSummary,
   GlossarySettingsState,
   OverlayDisplayOptions,
+  OverlayStyleUpdateInput,
   PluginInstallResult,
   ProviderSecretKind,
   SecretStatus,
   SubtitleEntry,
   TranslationProviderConfig,
 } from '../types/kotoha';
+
+export type { OverlayStyleUpdateInput } from '../types/kotoha';
 
 export const TAURI_EVENTS = {
   SUBTITLE: 'kotoha://subtitle',
@@ -25,12 +28,16 @@ export const TAURI_EVENTS = {
   OVERLAY_STYLE_CHANGED: 'kotoha://overlay-style-changed',
 } as const;
 
+/**
+ * Demo subtitles for the browser preview. `speaker_color` is static fixture data: in the app the
+ * colour always comes from Rust (`SpeakerKey::color_hex()`), the UI never computes it.
+ */
 export const INITIAL_SUBTITLES: SubtitleEntry[] = [
   {
     utterance_id: 101,
     speaker_key: { source: 'mumble', user_id: 12 },
     speaker_name: 'Alex',
-    speaker_color: getDeterministicSpeakerColor({ source: 'mumble', user_id: 12 }),
+    speaker_color: '#38BDF8',
     src_text: 'Push mid together in ten seconds, watch the flank.',
     translated_text: '10秒後に一緒にミッドを押し上げよう、横からの奇襲に注意して。',
     stage: 'translated',
@@ -40,7 +47,7 @@ export const INITIAL_SUBTITLES: SubtitleEntry[] = [
     utterance_id: 102,
     speaker_key: { source: 'mumble', user_id: 27 },
     speaker_name: 'Mina',
-    speaker_color: getDeterministicSpeakerColor({ source: 'mumble', user_id: 27 }),
+    speaker_color: '#FBBF24',
     src_text: 'Copy that, smoking stairs now and rotating behind you.',
     translated_text: null,
     stage: 'final_pending_translation',
@@ -50,7 +57,7 @@ export const INITIAL_SUBTITLES: SubtitleEntry[] = [
     utterance_id: 103,
     speaker_key: { source: 'mumble', user_id: 41 },
     speaker_name: 'Ren',
-    speaker_color: getDeterministicSpeakerColor({ source: 'mumble', user_id: 41 }),
+    speaker_color: '#34D399',
     src_text: 'Hold on, reloading my...',
     translated_text: null,
     stage: 'interim',
@@ -91,14 +98,6 @@ export interface GlossaryUpdateInput {
   enabled_profiles: string[];
   hotwords_score: number;
   glossary_dir?: string | null;
-}
-
-export interface OverlayStyleUpdateInput {
-  max_lines?: number;
-  show_source_text?: boolean;
-  locked?: boolean;
-  font_size_px?: number;
-  background_opacity?: number;
 }
 
 export const EMPTY_SECRET_STATUS: SecretStatus = {
@@ -226,6 +225,7 @@ function createInitialMockState(): AppRuntimeState {
       last_heartbeat_ms: 120,
     },
     subtitles: cloneState(INITIAL_SUBTITLES),
+    model_catalog: cloneState([...BUNDLED_MODEL_CATALOG]),
     wizard_completed: false,
     platform: 'linux',
     detected_mumble_paths: [
@@ -357,7 +357,10 @@ export function createMockBridge(
     },
 
     async downloadModelProfile(modelId: string): Promise<DownloadProgressEvent> {
-      const profile = findModelProfile(modelId);
+      const profile = findModelProfile(state.model_catalog, modelId);
+      if (!profile) {
+        throw new Error(`unknown model profile '${modelId}'`);
+      }
       const totalBytes = profile.size_mb * 1024 * 1024;
 
       const stage1: DownloadProgressEvent = {

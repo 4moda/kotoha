@@ -90,6 +90,14 @@ KOTOHA_E2E_MODEL_DIR=/path/to/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17-
 
 ### UI フロントエンド (`app/ui/`)
 
+UI の型（`app/ui/src/types/generated/`）は Rust から `ts-rs` で生成しています。Rust 側の型を変更したら次で再生成してください（CI は差分があると失敗します）:
+
+```bash
+KOTOHA_UPDATE_TS_BINDINGS=1 cargo test --manifest-path app/src-tauri/Cargo.toml --test ts_bindings_test
+```
+
+ローカル NMT モデルのカタログは `crates/kotoha-core/assets/model-catalog.json` です。変換済みモデルの `files`（サイズと SHA-256）は `cargo run -p kotoha-setup --bin hash-model-files -- <dir> --base-url <https-url>` で生成できます（手順は DESIGN.md「モデル SHA-256 確定・リリース手順」）。
+
 ```bash
 cd app/ui
 npm ci

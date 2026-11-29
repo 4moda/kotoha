@@ -12,7 +12,7 @@ use kotoha_core::domain::{
 use crate::backend::{LocalNmtBackend, LocalTranslateParams};
 use crate::config::{
     detect_model_family, resolve_compute_device_with_caps, resolve_model_profile,
-    validate_model_dir_layout, verify_file_sha256, HardwareCapabilities, LocalNmtConfig,
+    validate_model_dir_layout, verify_model_files, HardwareCapabilities, LocalNmtConfig,
     LocalNmtFamily, ResolvedDevice,
 };
 use crate::lang_tags::to_flores200;
@@ -51,10 +51,10 @@ impl LocalNmtTranslator {
     ) -> Result<Self, CoreError> {
         let profile = resolve_model_profile(&config.model_id, custom_profiles)?;
         let model_dir = config.models_root_dir.join(&profile.model_id);
-        let model_bin = validate_model_dir_layout(&model_dir)?;
+        validate_model_dir_layout(&model_dir)?;
 
         if config.verify_sha256 {
-            verify_file_sha256(&model_bin, &profile.sha256)?;
+            verify_model_files(&model_dir, &profile)?;
         }
 
         let resolved_device = resolve_compute_device_with_caps(config.device, &profile, caps);
@@ -94,9 +94,9 @@ impl LocalNmtTranslator {
         let caps = HardwareCapabilities::detect();
         let profile = resolve_model_profile(&config.model_id, custom_profiles)?;
         let model_dir = config.models_root_dir.join(&profile.model_id);
-        let model_bin = validate_model_dir_layout(&model_dir)?;
+        validate_model_dir_layout(&model_dir)?;
         if config.verify_sha256 {
-            verify_file_sha256(&model_bin, &profile.sha256)?;
+            verify_model_files(&model_dir, &profile)?;
         }
         let resolved_device = resolve_compute_device_with_caps(config.device, &profile, caps);
         let backend = Arc::new(crate::backend::native::Ct2NativeBackend::new(
