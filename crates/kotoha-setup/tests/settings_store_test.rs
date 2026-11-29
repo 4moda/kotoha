@@ -620,7 +620,7 @@ fn legacy_file_is_kept_when_the_secret_store_does_not_persist() {
     assert!(backups_in(&root).is_empty());
 
     // A save of the same provider writes the legacy field back verbatim.
-    let mut changed = outcome.settings.clone();
+    let mut changed = outcome.settings;
     changed.hotwords_score = 2.0;
     changed.translation_provider = TranslationProviderConfig::DeepL {
         use_free_endpoint: false,
@@ -643,7 +643,7 @@ fn legacy_file_is_kept_when_the_secret_store_does_not_persist() {
 
     // Another provider type would orphan the field: refused before writing.
     let after_save = fs::read(store.path()).unwrap();
-    let mut other = changed.clone();
+    let mut other = changed;
     other.translation_provider = TranslationProviderConfig::GasWebhook { timeout_ms: 1000 };
     assert!(store.ensure_preserves_legacy_secrets(&other).is_err());
     let err = store
