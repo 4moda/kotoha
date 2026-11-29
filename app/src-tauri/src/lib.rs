@@ -5,6 +5,7 @@ pub mod commands;
 pub mod secrets;
 pub mod state;
 pub mod tray;
+pub mod ts_bindings;
 
 use std::sync::{Arc, Mutex};
 

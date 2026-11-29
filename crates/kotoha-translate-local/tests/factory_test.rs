@@ -7,7 +7,7 @@ mod common;
 use std::fs;
 use std::sync::Arc;
 
-use common::{create_model_dir, unique_temp_dir, MockLocalLoader};
+use common::{create_model_dir, model_bin_only, unique_temp_dir, MockLocalLoader};
 use kotoha_core::application::TranslatorManager;
 use kotoha_core::domain::{
     default_model_catalog, ComputeDevice, ModelBackend, SecretRef, TranslationProviderConfig,
@@ -26,7 +26,7 @@ async fn composite_factory_switches_across_all_six_providers_in_translator_manag
     let mut custom = default_model_catalog();
     for p in &mut custom {
         if p.model_id == "opus-mt-en-ja-int8" {
-            p.sha256 = sha.clone();
+            p.files = model_bin_only(&sha);
             p.backend = ModelBackend::CTranslate2;
         }
     }

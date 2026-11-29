@@ -6,6 +6,12 @@ export default defineConfig({
   server: {
     port: 4173,
     strictPort: true,
+    fs: {
+      // The model catalog manifest lives in `crates/kotoha-core/assets/` (Rust embeds it with
+      // `include_str!`), so the dev server may serve files from the repository root
+      // (resolved relative to this project root).
+      allow: ['../..'],
+    },
   },
   preview: {
     port: 4173,

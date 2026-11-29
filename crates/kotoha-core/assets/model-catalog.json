@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "model_id": "fugumt-en-ja-int8",
+      "display_name": "FuguMT EN->JA (CPU Fast INT8)",
+      "backend": "c_translate2",
+      "supported_langs": [
+        "en->ja"
+      ],
+      "recommended_device": "cpu",
+      "supported_devices": [
+        "auto",
+        "cpu",
+        "cuda"
+      ],
+      "compute_type": "int8",
+      "size_mb": 200,
+      "license": "CC-BY-SA-4.0",
+      "license_caution": "commercial_ok",
+      "summary": "Ultra-low-latency CPU-friendly English-to-Japanese default NMT model (tens of ms per utterance).",
+      "files": [
+        {
+          "path": "model.bin",
+          "url": "https://huggingface.co/kotoha-models/fugumt-en-ja-ct2-int8/resolve/main/model.bin",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "config.json",
+          "url": "https://huggingface.co/kotoha-models/fugumt-en-ja-ct2-int8/resolve/main/config.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "shared_vocabulary.json",
+          "url": "https://huggingface.co/kotoha-models/fugumt-en-ja-ct2-int8/resolve/main/shared_vocabulary.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "source.spm",
+          "url": "https://huggingface.co/kotoha-models/fugumt-en-ja-ct2-int8/resolve/main/source.spm",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "target.spm",
+          "url": "https://huggingface.co/kotoha-models/fugumt-en-ja-ct2-int8/resolve/main/target.spm",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        }
+      ]
+    },
+    {
+      "model_id": "opus-mt-en-ja-int8",
+      "display_name": "OPUS-MT EN->JA (CPU Permissive INT8)",
+      "backend": "c_translate2",
+      "supported_langs": [
+        "en->ja"
+      ],
+      "recommended_device": "cpu",
+      "supported_devices": [
+        "auto",
+        "cpu",
+        "cuda"
+      ],
+      "compute_type": "int8",
+      "size_mb": 150,
+      "license": "CC-BY-4.0",
+      "license_caution": "commercial_ok",
+      "summary": "Compact Helsinki-NLP model with permissive CC-BY-4.0 attribution terms for CPU execution.",
+      "files": [
+        {
+          "path": "model.bin",
+          "url": "https://huggingface.co/kotoha-models/opus-mt-en-ja-ct2-int8/resolve/main/model.bin",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "config.json",
+          "url": "https://huggingface.co/kotoha-models/opus-mt-en-ja-ct2-int8/resolve/main/config.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "shared_vocabulary.json",
+          "url": "https://huggingface.co/kotoha-models/opus-mt-en-ja-ct2-int8/resolve/main/shared_vocabulary.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "source.spm",
+          "url": "https://huggingface.co/kotoha-models/opus-mt-en-ja-ct2-int8/resolve/main/source.spm",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "target.spm",
+          "url": "https://huggingface.co/kotoha-models/opus-mt-en-ja-ct2-int8/resolve/main/target.spm",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        }
+      ]
+    },
+    {
+      "model_id": "nllb-200-distilled-600m-int8",
+      "display_name": "NLLB-200 Distilled 600M (Multilingual INT8, Non-Commercial)",
+      "backend": "c_translate2",
+      "supported_langs": [
+        "multilingual"
+      ],
+      "recommended_device": "auto",
+      "supported_devices": [
+        "auto",
+        "cpu",
+        "cuda"
+      ],
+      "compute_type": "int8",
+      "size_mb": 650,
+      "license": "CC-BY-NC-4.0",
+      "license_caution": "non_commercial",
+      "summary": "200-language distilled NMT model balanced for CPU or CUDA GPU. Non-commercial license only.",
+      "files": [
+        {
+          "path": "model.bin",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-distilled-600m-ct2-int8/resolve/main/model.bin",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "config.json",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-distilled-600m-ct2-int8/resolve/main/config.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "shared_vocabulary.json",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-distilled-600m-ct2-int8/resolve/main/shared_vocabulary.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "sentencepiece.bpe.model",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-distilled-600m-ct2-int8/resolve/main/sentencepiece.bpe.model",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        }
+      ]
+    },
+    {
+      "model_id": "nllb-200-1.3b-fp16",
+      "display_name": "NLLB-200 1.3B (High-Accuracy GPU FP16, Non-Commercial)",
+      "backend": "c_translate2",
+      "supported_langs": [
+        "multilingual"
+      ],
+      "recommended_device": "cuda",
+      "supported_devices": [
+        "auto",
+        "cuda",
+        "cpu"
+      ],
+      "compute_type": "float16",
+      "size_mb": 2600,
+      "license": "CC-BY-NC-4.0",
+      "license_caution": "non_commercial",
+      "summary": "High-accuracy 200-language NMT for CUDA GPUs (4GB+ VRAM recommended). Non-commercial license only.",
+      "files": [
+        {
+          "path": "model.bin",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-1.3b-ct2-fp16/resolve/main/model.bin",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "config.json",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-1.3b-ct2-fp16/resolve/main/config.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "shared_vocabulary.json",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-1.3b-ct2-fp16/resolve/main/shared_vocabulary.json",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        },
+        {
+          "path": "sentencepiece.bpe.model",
+          "url": "https://huggingface.co/kotoha-models/nllb-200-1.3b-ct2-fp16/resolve/main/sentencepiece.bpe.model",
+          "size_bytes": null,
+          "sha256": "pending-release-manifest"
+        }
+      ]
+    }
+  ]
+}

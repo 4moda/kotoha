@@ -9,6 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{sha256_hex, unique_temp_dir, LocalDownloadServer, ScriptedResponse};
+use kotoha_core::domain::{default_model_catalog, ModelFile, ModelProfile};
 use kotoha_setup::{
     cleanup_stale_part_files, part_path_for, DownloadPhase, DownloadProgress, ModelDownloader,
     ModelDownloaderConfig, SetupError, PENDING_RELEASE_MANIFEST_SHA256,
@@ -427,6 +428,304 @@ async fn aborts_mid_stream_when_body_exceeds_limit_without_a_content_length() {
         .await
         .expect_err("hard cap must apply mid-stream");
     assert!(matches!(err, SetupError::Network(_)), "{err:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ---- Multi-file model downloads (`ModelDownloader::download_model`) ----
+
+fn sample_profile(model_id: &str, files: Vec<ModelFile>) -> ModelProfile {
+    let mut profile = default_model_catalog()
+        .into_iter()
+        .next()
+        .expect("built-in catalog is not empty");
+    model_id.clone_into(&mut profile.model_id);
+    profile.size_mb = 1;
+    profile.files = files;
+    profile
+}
+
+fn file_entry(base_url: &str, path: &str, body: &[u8]) -> ModelFile {
+    ModelFile {
+        path: path.to_owned(),
+        url: format!("{base_url}/files/{path}"),
+        size_bytes: Some(body.len() as u64),
+        sha256: sha256_hex(body),
+    }
+}
+
+fn ct2_layout() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("model.bin", b"CT2-WEIGHTS-0123456789".to_vec()),
+        ("config.json", b"{\"add_source_bos\": false}".to_vec()),
+        ("shared_vocabulary.json", b"[\"<s>\", \"</s>\"]".to_vec()),
+        ("source.spm", b"spm-source".to_vec()),
+        ("tokenizer/target.spm", b"spm-target".to_vec()),
+    ]
+}
+
+async fn serve_layout(layout: Vec<(&'static str, Vec<u8>)>) -> LocalDownloadServer {
+    LocalDownloadServer::start(move |req| {
+        layout
+            .iter()
+            .find(|(path, _)| req.target == format!("/files/{path}"))
+            .map_or_else(
+                || ScriptedResponse::status("404 Not Found", b"not found"),
+                |(_, body)| ScriptedResponse::ok_bytes(body.clone()),
+            )
+    })
+    .await
+}
+
+fn has_work_dirs(root: &Path) -> bool {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with('.'))
+}
+
+#[tokio::test]
+async fn download_model_fetches_every_manifest_file_and_verifies_each_digest() {
+    let layout = ct2_layout();
+    let server = serve_layout(layout.clone()).await;
+    let files: Vec<ModelFile> = layout
+        .iter()
+        .map(|(path, body)| file_entry(&server.base_url, path, body))
+        .collect();
+    let total: u64 = layout.iter().map(|(_, b)| b.len() as u64).sum();
+    let profile = sample_profile("multi-file-int8", files);
+
+    let root = unique_temp_dir("kotoha_dl_multi");
+    let _ = fs::remove_dir_all(&root);
+    let mut events: Vec<DownloadProgress> = Vec::new();
+    let downloaded = ModelDownloader::new()
+        .download_model(&profile, &root, |p| events.push(p))
+        .await
+        .expect("multi-file download must succeed");
+
+    assert!(downloaded.verified);
+    assert_eq!(downloaded.dir, root.join("multi-file-int8"));
+    assert_eq!(downloaded.bytes_downloaded, total);
+    assert_eq!(downloaded.files.len(), layout.len());
+    for (path, body) in &layout {
+        let on_disk = path
+            .split('/')
+            .fold(downloaded.dir.clone(), |acc, part| acc.join(part));
+        assert_eq!(&fs::read(&on_disk).unwrap(), body);
+    }
+    assert!(downloaded
+        .files
+        .iter()
+        .all(|f| f.path.starts_with(&downloaded.dir)));
+    assert_eq!(server.requests().len(), layout.len());
+
+    // Aggregate progress: monotonic, bounded by the manifest total, one final Completed event.
+    let mut last = 0;
+    for event in &events {
+        assert!(
+            event.bytes_downloaded >= last,
+            "progress must not go backwards"
+        );
+        assert_eq!(event.total_bytes, Some(total));
+        last = event.bytes_downloaded;
+    }
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|e| e.phase == DownloadPhase::Completed)
+        .collect();
+    assert_eq!(completed.len(), 1);
+    assert_eq!(
+        events.last().map(|e| e.phase),
+        Some(DownloadPhase::Completed)
+    );
+    assert_eq!(completed[0].bytes_downloaded, total);
+    assert!(!has_work_dirs(&root));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn download_model_refuses_pending_digests_by_default_without_any_request() {
+    let layout = ct2_layout();
+    let server = serve_layout(layout.clone()).await;
+    let mut files: Vec<ModelFile> = layout
+        .iter()
+        .map(|(path, body)| file_entry(&server.base_url, path, body))
+        .collect();
+    // Only the last file is still pending: the whole model must still be refused.
+    if let Some(last) = files.last_mut() {
+        last.sha256 = PENDING_RELEASE_MANIFEST_SHA256.to_owned();
+        last.size_bytes = None;
+    }
+    let profile = sample_profile("pending-int8", files);
+    let root = unique_temp_dir("kotoha_dl_multi_pending");
+    let _ = fs::remove_dir_all(&root);
+
+    let downloader = ModelDownloader::new();
+    assert!(!downloader.config().allow_unverified_in_dev);
+    let err = downloader
+        .download_model(&profile, &root, |_| {})
+        .await
+        .expect_err("pending digest must be refused by default");
+    assert!(matches!(err, SetupError::InvalidConfig(_)));
+    assert!(server.requests().is_empty(), "nothing may be fetched");
+    assert!(!root.join("pending-int8").exists());
+
+    // The shipped catalog is refused the same way, for every model.
+    for builtin in default_model_catalog() {
+        let err = downloader
+            .download_model(&builtin, &root, |_| {})
+            .await
+            .expect_err("built-in pending catalog entry must be refused by default");
+        assert!(matches!(err, SetupError::InvalidConfig(_)));
+    }
+    assert!(!root.exists() || fs::read_dir(&root).unwrap().next().is_none());
+
+    // The explicit development override still downloads, but reports `verified = false`.
+    let dev = ModelDownloader::with_config(ModelDownloaderConfig {
+        allow_unverified_in_dev: true,
+        ..ModelDownloaderConfig::default()
+    });
+    let dev_model = dev
+        .download_model(&profile, &root, |_| {})
+        .await
+        .expect("dev override allows pending digests");
+    assert!(!dev_model.verified);
+    assert_eq!(
+        dev_model.files.iter().filter(|f| f.verified).count(),
+        layout.len() - 1
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn download_model_failure_leaves_previous_install_untouched_and_no_staging_dirs() {
+    let layout = ct2_layout();
+    let server = serve_layout(layout.clone()).await;
+    let mut files: Vec<ModelFile> = layout
+        .iter()
+        .map(|(path, body)| file_entry(&server.base_url, path, body))
+        .collect();
+    let root = unique_temp_dir("kotoha_dl_multi_atomic");
+    let _ = fs::remove_dir_all(&root);
+    let model_dir = root.join("atomic-int8");
+    fs::create_dir_all(&model_dir).unwrap();
+    fs::write(model_dir.join("model.bin"), b"previous install").unwrap();
+
+    // Tampered digest on the 3rd file: earlier files downloaded fine, but nothing is committed.
+    files[2].sha256 = "0".repeat(64);
+    let profile = sample_profile("atomic-int8", files.clone());
+    let err = ModelDownloader::new()
+        .download_model(&profile, &root, |_| {})
+        .await
+        .expect_err("checksum mismatch must fail the whole model");
+    assert!(matches!(err, SetupError::ChecksumMismatch { .. }));
+    assert_eq!(
+        fs::read(model_dir.join("model.bin")).unwrap(),
+        b"previous install"
+    );
+    assert!(!model_dir.join("config.json").exists());
+    assert!(!has_work_dirs(&root));
+
+    // Size mismatch against the manifest is refused too (digest matches, size is wrong).
+    files[2].sha256 = sha256_hex(&layout[2].1);
+    files[2].size_bytes = Some(layout[2].1.len() as u64 + 1);
+    let profile = sample_profile("atomic-int8", files.clone());
+    let err = ModelDownloader::new()
+        .download_model(&profile, &root, |_| {})
+        .await
+        .expect_err("size mismatch must fail the whole model");
+    assert!(matches!(err, SetupError::InvalidConfig(_)));
+    assert_eq!(
+        fs::read(model_dir.join("model.bin")).unwrap(),
+        b"previous install"
+    );
+    assert!(!has_work_dirs(&root));
+
+    // A correct manifest replaces the previous install as a whole.
+    files[2].size_bytes = Some(layout[2].1.len() as u64);
+    let profile = sample_profile("atomic-int8", files);
+    ModelDownloader::new()
+        .download_model(&profile, &root, |_| {})
+        .await
+        .expect("valid manifest must replace the install");
+    assert_eq!(fs::read(model_dir.join("model.bin")).unwrap(), layout[0].1);
+    assert!(model_dir.join("config.json").exists());
+    assert!(!has_work_dirs(&root));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn download_model_rejects_unsafe_paths_duplicates_and_urls_before_fetching() {
+    let layout = ct2_layout();
+    let server = serve_layout(layout.clone()).await;
+    let good = file_entry(&server.base_url, "model.bin", &layout[0].1);
+    let root = unique_temp_dir("kotoha_dl_multi_reject");
+    let _ = fs::remove_dir_all(&root);
+    let downloader = ModelDownloader::new();
+
+    for bad_path in ["../escape.bin", "/abs.bin", "a/../b", ".hidden", "a\\b"] {
+        let mut bad = good.clone();
+        bad.path = bad_path.to_owned();
+        let profile = sample_profile("reject-int8", vec![good.clone(), bad]);
+        let err = downloader
+            .download_model(&profile, &root, |_| {})
+            .await
+            .expect_err("unsafe path must be refused");
+        assert!(matches!(err, SetupError::InvalidConfig(_)));
+    }
+
+    let dup = sample_profile("reject-int8", vec![good.clone(), good.clone()]);
+    assert!(matches!(
+        downloader.download_model(&dup, &root, |_| {}).await,
+        Err(SetupError::InvalidConfig(_))
+    ));
+
+    let mut insecure = good.clone();
+    insecure.url = "http://example.com/model.bin".to_owned();
+    let insecure = sample_profile("reject-int8", vec![insecure]);
+    assert!(matches!(
+        downloader.download_model(&insecure, &root, |_| {}).await,
+        Err(SetupError::SecurityViolation(_))
+    ));
+
+    let empty = sample_profile("reject-int8", Vec::new());
+    assert!(matches!(
+        downloader.download_model(&empty, &root, |_| {}).await,
+        Err(SetupError::InvalidConfig(_))
+    ));
+
+    let bad_id = sample_profile("../evil", vec![good]);
+    assert!(matches!(
+        downloader.download_model(&bad_id, &root, |_| {}).await,
+        Err(SetupError::InvalidConfig(_))
+    ));
+
+    assert!(server.requests().is_empty(), "nothing may be fetched");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cleanup_stale_part_files_removes_interrupted_staging_dirs() {
+    let root = unique_temp_dir("kotoha_dl_cleanup_staging");
+    let _ = fs::remove_dir_all(&root);
+    let staging = root.join(".fugumt-en-ja-int8.staging-123-1");
+    let old = root.join(".fugumt-en-ja-int8.old-123-2");
+    let model_dir = root.join("fugumt-en-ja-int8");
+    for dir in [&staging, &old, &model_dir] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(staging.join("model.bin.1.1.part"), b"partial").unwrap();
+    fs::write(old.join("model.bin"), b"old").unwrap();
+    fs::write(model_dir.join("model.bin"), b"done").unwrap();
+
+    assert_eq!(cleanup_stale_part_files(&root), 2);
+    assert!(!staging.exists());
+    assert!(!old.exists());
+    assert!(model_dir.join("model.bin").exists());
 
     let _ = fs::remove_dir_all(&root);
 }

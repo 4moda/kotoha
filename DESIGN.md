@@ -373,7 +373,7 @@ Rust コアは **Clean / Hexagonal (Onion) Architecture** に基づき、依存�
 
 | レイヤー | パス / クレート | 依存許可範囲 | 主な責務・構成要素 |
 | :--- | :--- | :--- | :--- |
-| **Domain (最内層)** | `kotoha-core/src/domain/` | 純粋 Rust (`serde`, `thiserror` 等のみ。`tokio`/`reqwest`/`interprocess`/`tauri` 禁止) | **Entities / Value Objects**: `SpeakerKey`, `LanguageCode`, `AudioChunk`, `UtteranceId`, `TranscriptEvent`, `TranslationRequest`, `TranslationResult`, `TranslateContext`, `SubtitleEntry`, `GlossaryProfile`, `HotwordsConfig`, `ModelProfile`, `ComputeDevice`, `TranslationProviderConfig`, `Secret`, `SecretRef`<br>**Ports (Traits)**: `SttEngine`, `SttStream`, `Resampler`, `Translator`, `AudioInputSource`, `SubtitleSink`, `SettingsRepository`, `GlossaryRepository`, `SecretStore`<br>**Pure Logic**: Pre-filter 判定、話者カラーハッシュ、Context Window 管理、用語辞書最長一致プレースホルダ保護/復元 |
+| **Domain (最内層)** | `kotoha-core/src/domain/` | 純粋 Rust (`serde`, `thiserror`, 型生成用 derive の `ts-rs` 等のみ。`tokio`/`reqwest`/`interprocess`/`tauri` 禁止) | **Entities / Value Objects**: `SpeakerKey`, `LanguageCode`, `AudioChunk`, `UtteranceId`, `TranscriptEvent`, `TranslationRequest`, `TranslationResult`, `TranslateContext`, `SubtitleEntry`, `GlossaryProfile`, `HotwordsConfig`, `ModelProfile`, `ComputeDevice`, `TranslationProviderConfig`, `Secret`, `SecretRef`<br>**Ports (Traits)**: `SttEngine`, `SttStream`, `Resampler`, `Translator`, `AudioInputSource`, `SubtitleSink`, `SettingsRepository`, `GlossaryRepository`, `SecretStore`<br>**Pure Logic**: Pre-filter 判定、話者カラーハッシュ、Context Window 管理、用語辞書最長一致プレースホルダ保護/復元 |
 | **Application** | `kotoha-core/src/application/` | `domain` のみ | `PipelineService`（イベント振り分けと話者別 STT ワーカーのライフサイクル管理・前処理・Pre-filter・文脈/用語辞書注入・上限付き/締め切り付き翻訳キュー・`utterance_id` 順序保証・`SubtitleSink` 通知）<br>`SourceSessionManager`（`conn_id` 所有権管理と切断クリーンアップ）<br>`TranslatorManager`（設定変更時の翻訳プロバイダ／モデルプロファイル実行時ホットスワップ）<br>`GlossaryManager`（複数 TOML 用語辞書の読込・優先マージ・STT Hotwords / 翻訳辞書同期） |
 | **Infrastructure** | `kotoha-core/src/infrastructure/`<br>`kotoha-protocol`<br>`kotoha-stt-sherpa` (P2)<br>`kotoha-translate-local` (P2)<br>`kotoha-translate-http` (P2) | `domain`, `application`, 外部 I/O クレート | `IpcServerAdapter`（`tokio` + `interprocess` + `kotoha-protocol`、`AudioInputSource` 実装）<br>`StreamResampler`（`Resampler` 実装。任意 ch → モノラル平均ダウンミックス、8k..192kHz → 16 kHz `f32`。話者ごとに状態を持つアンチエイリアス付き FIR リサンプラ。`AudioPreprocessor` は RMS 計算とファクトリを提供）<br>`MockSttAdapter` / `MockTranslatorAdapter`（Phase 1 検証用）<br>`TomlGlossaryRepository`（`glossaries/*.toml` 読込）<br>Phase 2 外部アダプタ群（`sherpa-onnx`, `ct2rs` + モデルダウンローダ, HTTP API 群）<br>`JsonSettingsRepository` / `InMemorySecretStore`・`EnvSecretStore`（OS キーチェーン版 `AppSecretStore` は `app/src-tauri/src/secrets.rs`） |
 | **Presentation (最外層)** | `kotoha-core/src/bin/kotoha_ipc_monitor.rs` (P1)<br>`app/src-tauri` (P3) + `app/ui` | 全内側レイヤー（DI 組み立て担当） | `kotoha-ipc-monitor` CLI（受信統計・RMS・ドロップ数・パイプライン出力）<br>Tauri v2 Commands / Event Bridge (`SubtitleSink` 実装) / System Tray / Overlay UI |
@@ -671,16 +671,30 @@ pub enum ComputeDevice {
     Metal,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+// 定義の実体は crates/kotoha-core/src/domain/model_catalog.rs（カタログ本体は JSON マニフェスト）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(deny_unknown_fields)]
 pub struct ModelProfile {
-    pub model_id: String,
-    pub backend: String,              // 例: "ctranslate2", "openai_compatible"
-    pub supported_langs: Vec<String>, // 例: ["en->ja"] / ["multilingual"]
-    pub recommended_device: ComputeDevice,
-    pub size_mb: u32,
-    pub license: String,              // 例: "CC-BY-SA-4.0", "CC-BY-4.0", "CC-BY-NC-4.0"
-    pub sha256: String,
-    pub download_url: String,
+    pub model_id: String,                     // = モデルディレクトリ名
+    pub display_name: String,
+    pub backend: ModelBackend,                // "c_translate2" | "onnx" | "open_ai_compatible"
+    pub supported_langs: Vec<String>,         // 例: ["en->ja"] / ["multilingual"]
+    pub recommended_device: ComputeDevice,    // supported_devices に含まれること
+    pub supported_devices: Vec<ComputeDevice>,
+    pub compute_type: String,                 // 変換時の量子化: "int8" / "float16" 等
+    pub size_mb: u32,                         // 表示用の目安（サイズ未確定時の DL 上限にも使用）
+    pub license: String,                      // 例: "CC-BY-SA-4.0", "CC-BY-4.0", "CC-BY-NC-4.0"
+    pub license_caution: LicenseCaution,      // "commercial_ok" | "non_commercial"
+    pub summary: String,
+    pub files: Vec<ModelFile>,                // CTranslate2 は model.bin + config/語彙/トークナイザ
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+pub struct ModelFile {
+    pub path: String,             // モデルディレクトリからの相対パス（"/" 区切り、".." 禁止）
+    pub url: String,              // https:// のみ
+    pub size_bytes: Option<u64>,  // sha256 確定後は必須
+    pub sha256: String,           // 64 桁小文字 hex、または "pending-release-manifest"
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -762,6 +776,25 @@ Kotoha は「ローカル NMT」を単一の固定モデルとして扱わず、
 | `nllb-200-1.3b-fp16` | 高精度多言語 NMT (`ctranslate2`) | **`Cuda`** (VRAM 4GB+) | ~2.6 GB | **CC-BY-NC-4.0 (非商用限定)** | GPU 環境向け高精度多言語 NMT（要非商用注意表示） |
 | ローカル LLM（例: `qwen2.5:7b` / `gemma2:9b` 等） | `OpenAiCompatible` (`Ollama` / `LM Studio`) | **`Cuda` / `Metal` (Apple Silicon)** | 4〜8 GB | モデル毎 (Apache-2.0 等) | 文脈 5〜10 発話＋用語辞書を活かした高精度・口語翻訳（`localhost:11434/v1` 等へ接続） |
 
+#### モデルカタログ・マニフェスト (`crates/kotoha-core/assets/model-catalog.json`)
+
+- **単一の定義元**: 上表の NMT プロファイルは Rust コードではなく JSON マニフェスト `crates/kotoha-core/assets/model-catalog.json` に記述する。`kotoha-core` は `include_str!` で埋め込み、`ModelCatalogManifest::from_json` で検証（`schema_version`、`model_id` の重複、`deny_unknown_fields`、パスの安全性、`https://` URL、`supported_devices` ⊇ `recommended_device`、CTranslate2 は `model.bin` 必須、確定済み `sha256` には `size_bytes` 必須）してから `default_model_catalog()` として公開する。
+- **UI への受け渡し**: Tauri 内の UI は `get_app_state` のスナップショット (`AppRuntimeState.model_catalog`) からカタログを受け取る。UI 側に別コピーは持たない。Tauri 無しのブラウザデモ／モックブリッジだけが同じ JSON ファイルを直接 import する。
+- **マルチファイル形式**: CTranslate2 モデルは `model.bin` に加えて `config.json`・語彙 (`shared_vocabulary.json` 等)・トークナイザ (`source.spm` / `target.spm` / `sentencepiece.bpe.model` 等) が必要なため、1 エントリは **ファイルの配列**（各ファイルに `path`・`url`・`size_bytes`・`sha256`）とする。アーカイブ 1 本 + SHA-256 方式は展開処理（zip-slip 対策・追加依存）が必要になるため採用しない。
+- **ダウンロード (`ModelDownloader::download_model`)**: 全エントリを通信前に検証し、1 つでも `pending-release-manifest` が含まれれば（`allow_unverified_in_dev` 以外では）**1 リクエストも送らずに拒否する（フェイルクローズ）**。各ファイルはステージングディレクトリ `<models>/.<model_id>.staging-*` へ `.part` 経由でストリーミングし、SHA-256 と（判明していれば）厳密サイズを照合する。全ファイル成功後にのみステージングをモデルディレクトリへ rename するため、失敗時は既存インストールが残る。中断で残ったステージングは起動時の `cleanup_stale_part_files` が削除する。
+- **読み込み時検証**: `kotoha-translate-local` はモデル読み込み時にもマニフェストの全ファイルのサイズと SHA-256 を照合し、未確定ハッシュは拒否する。
+- **将来の署名付き配布（未実装）**: リリースごとに `model-catalog.json` と分離署名 `model-catalog.json.sig`（Ed25519 / minisign 形式）を配布し、アプリに固定埋め込みした公開鍵で**パース前に**署名を検証する。検証に失敗したマニフェストは使わず、埋め込み版へフォールバックする。署名付きで差し替え可能にするため `schema_version` を必須とし、互換性のない変更では番号を上げる（未知フィールドは `deny_unknown_fields` で拒否されるため、項目追加も `schema_version` の更新を伴う）。
+
+#### モデル SHA-256 確定・リリース手順
+
+現在の内蔵マニフェストは全ファイルが `sha256: "pending-release-manifest"`・`size_bytes: null` で、既定設定では内蔵ローカルモデルを取得・利用できない（#68）。オーナーが以下の手順で確定させる。
+
+1. 各モデルを `ct2-transformers-converter`（`--quantization int8` / `float16`）で CTranslate2 形式に変換し、トークナイザ／語彙ファイルを同じディレクトリに揃える。
+2. 変換済みディレクトリを公開ホスティング（例: Hugging Face の `kotoha-models/<repo>`）にアップロードする。ディレクトリ構成は URL のパス構成と一致させる。
+3. `cargo run -p kotoha-setup --bin hash-model-files -- <変換済みディレクトリ> --base-url https://huggingface.co/kotoha-models/<repo>/resolve/main` を実行し、出力された `files` と `size_mb` を `model-catalog.json` の該当エントリへ貼り付ける（隠しファイル・`.part` は対象外）。
+4. `cargo test -p kotoha-core --test domain_model_catalog_test` で検証する。全ハッシュが確定したら「未確定であること」を確認しているテスト `builtin_manifest_hashes_are_still_pending_release` を更新／削除する。
+5. `pending-release-manifest` が残っていないことを確認してからリリースする（`grep -c pending-release-manifest crates/kotoha-core/assets/model-catalog.json` が 0）。
+
 #### 全翻訳プロバイダ比較と非公式エンドポイント非採用方針
 
 | カテゴリ / プロバイダ | 実装技術 / 接続先 | 特徴・強み | 必要な外部要素 / モデル・API |
@@ -796,6 +829,8 @@ Kotoha は「ローカル NMT」を単一の固定モデルとして扱わず、
 ### 4.3 UI レイヤー (`app/ui` & `app/src-tauri`)
 
 - **技術スタック**: Tauri v2 (Rust バックエンド) + React 19 + TypeScript + Vite。
+- **型の単一定義元 (Rust → TypeScript)**: Tauri 境界を越える型（`SubtitleEntry`・`TranslationProviderConfig`・`ModelProfile`・`AppRuntimeState` などのスナップショット／イベント DTO）は Rust で定義し、`ts-rs` で `app/ui/src/types/generated/` に生成してコミットする。UI は `app/ui/src/types/kotoha.ts`（生成型の再エクスポートと UI 専用の補助型のみ）経由で参照し、手書きの重複定義は持たない。`kotoha-core` と `kotoha-app` のテスト（`ts_bindings_test`）が生成結果とコミット済みファイルを比較し、差分があれば CI を失敗させる。再生成は `KOTOHA_UPDATE_TS_BINDINGS=1 cargo test --manifest-path app/src-tauri/Cargo.toml --test ts_bindings_test`。
+- **話者カラー**: 色は Rust の `SpeakerKey::color_hex()` だけが決め、`SubtitleEntry.speaker_color` で UI に送る。UI 側では計算しない（デモ／テスト用データは固定色を持つ）。
 - **3 つの主要画面 / コンポーネント**:
   1. **字幕オーバーレイウィンドウ (`Overlay`)**:
      - 透過・フレームレス・タスクバー非表示・最前面（Always-on-Top）・マウスイベント透過（クリックスルー: Tauri `set_ignore_cursor_events(true)`）。

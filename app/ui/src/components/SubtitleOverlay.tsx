@@ -2,7 +2,6 @@ import type {
   OverlayDisplayOptions,
   SubtitleEntry,
 } from '../types/kotoha';
-import { getDeterministicSpeakerColor } from '../data/modelCatalog';
 
 export interface SubtitleOverlayProps {
   entries: readonly SubtitleEntry[];
@@ -73,8 +72,8 @@ export function SubtitleOverlay({
         <ul className="subtitle-list" data-testid="subtitle-list">
           {visibleEntries.map((entry) => {
             const { stage } = entry;
-            const badgeColor =
-              entry.speaker_color || getDeterministicSpeakerColor(entry.speaker_key);
+            // Speaker colours are decided in Rust (`SpeakerKey::color_hex()`).
+            const badgeColor = entry.speaker_color;
 
             return (
               <li

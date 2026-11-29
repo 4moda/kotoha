@@ -17,8 +17,8 @@ pub use backend::{
 pub use config::{
     compute_file_sha256_hex, detect_model_family, resolve_compute_device,
     resolve_compute_device_with_caps, resolve_model_profile, validate_model_dir_layout,
-    validate_model_id, verify_file_sha256, HardwareCapabilities, LocalNmtConfig, LocalNmtFamily,
-    ResolvedDevice,
+    validate_model_id, verify_file_sha256, verify_model_files, HardwareCapabilities,
+    LocalNmtConfig, LocalNmtFamily, ResolvedDevice,
 };
 pub use factory::{CompositeTranslatorFactory, LocalNmtTranslatorFactory};
 pub use lang_tags::to_flores200;

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
-import { createDefaultProviderConfig } from '../data/modelCatalog';
+import { BUNDLED_MODEL_CATALOG, createDefaultProviderConfig } from '../data/modelCatalog';
 import {
   SECRET_STATUS_FIELD,
   TAURI_EVENTS,
@@ -35,6 +35,11 @@ describe('tauriBridge', () => {
     expect(initialState.tgt_lang).toBe('ja');
     expect(initialState.glossary.hotwords_score).toBe(1.5);
     expect(initialState.glossary.profiles.length).toBeGreaterThanOrEqual(2);
+    // The mock snapshot carries the same manifest Rust embeds (no separate UI copy).
+    expect(initialState.model_catalog).toEqual(BUNDLED_MODEL_CATALOG);
+    for (const entry of initialState.subtitles) {
+      expect(entry.speaker_color).toMatch(/^#[0-9A-F]{6}$/);
+    }
 
     const lockedState = await bridge.setOverlayLocked(false);
     expect(lockedState.locked).toBe(false);

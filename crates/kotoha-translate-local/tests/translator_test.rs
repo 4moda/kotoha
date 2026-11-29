@@ -8,7 +8,8 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use common::{
-    create_model_dir, sample_request, unique_temp_dir, MockLocalBackend, MockLocalLoader,
+    create_model_dir, model_bin_only, sample_request, unique_temp_dir, MockLocalBackend,
+    MockLocalLoader,
 };
 use kotoha_core::application::TranslatorManager;
 use kotoha_core::domain::{
@@ -39,9 +40,9 @@ async fn model_granular_switching_flores_prefixes_and_placeholder_guard() {
         .into_iter()
         .map(|mut p| {
             if p.model_id == "fugumt-en-ja-int8" {
-                p.sha256 = fugu_sha.clone();
+                p.files = model_bin_only(&fugu_sha);
             } else if p.model_id == "nllb-200-distilled-600m-int8" {
-                p.sha256 = nllb_sha.clone();
+                p.files = model_bin_only(&nllb_sha);
             }
             p
         })

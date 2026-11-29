@@ -167,7 +167,9 @@ pub async fn install_mumble_plugin(
     }
 }
 
-/// Downloads and verifies `modelId` from the catalog, streaming `kotoha://download-progress` events.
+/// Downloads and verifies every manifest file of `modelId` from the catalog, streaming
+/// `kotoha://download-progress` events. Catalog entries whose SHA-256 is still pending are
+/// refused (fail-closed).
 #[tauri::command]
 pub async fn download_model_profile(
     app: AppHandle,
@@ -178,39 +180,31 @@ pub async fn download_model_profile(
         .find_model_profile(&model_id)
         .ok_or_else(|| format!("unknown model profile '{model_id}'"))?;
 
-    let fallback_total_bytes = u64::from(profile.size_mb).saturating_mul(1024 * 1024);
-    let dest_path = state
-        .models_root_dir()
-        .join(&profile.model_id)
-        .join("model.bin");
+    let fallback_total_bytes = profile
+        .total_size_bytes()
+        .unwrap_or_else(|| profile.estimated_size_bytes());
+    let models_root = state.models_root_dir().to_path_buf();
 
     let downloader = ModelDownloader::new();
     let app_for_progress = app.clone();
     let model_id_for_progress = profile.model_id.clone();
 
     let download_res = downloader
-        .download_file_with_expected_size(
-            &profile.model_id,
-            &profile.download_url,
-            &dest_path,
-            &profile.sha256,
-            Some(fallback_total_bytes),
-            move |progress| {
-                let event =
-                    DownloadProgressEventDto::from_setup_progress(&progress, fallback_total_bytes);
-                let _ = app_for_progress.emit(EVENT_DOWNLOAD_PROGRESS, &event);
-            },
-        )
+        .download_model(&profile, &models_root, move |progress| {
+            let event =
+                DownloadProgressEventDto::from_setup_progress(&progress, fallback_total_bytes);
+            let _ = app_for_progress.emit(EVENT_DOWNLOAD_PROGRESS, &event);
+        })
         .await;
 
     match download_res {
-        Ok(artifact) => {
+        Ok(model) => {
             let final_event = DownloadProgressEventDto {
                 model_id: model_id_for_progress,
-                bytes_downloaded: artifact.bytes_downloaded,
-                total_bytes: artifact.bytes_downloaded.max(fallback_total_bytes),
+                bytes_downloaded: model.bytes_downloaded,
+                total_bytes: model.bytes_downloaded.max(fallback_total_bytes),
                 status: ModelDownloadStatus::Verified,
-                sha256_verified: artifact.verified,
+                sha256_verified: model.verified,
                 error_message: None,
             };
             let _ = app.emit(EVENT_DOWNLOAD_PROGRESS, &final_event);

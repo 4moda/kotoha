@@ -25,6 +25,7 @@ use kotoha_translate_local::{CompositeTranslatorFactory, LocalNmtTranslatorFacto
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::spawn_blocking;
+use ts_rs::TS;
 
 use crate::secrets::{
     openai_key_origin_mismatch, AppSecretStore, OriginBoundSecrets,
@@ -63,8 +64,8 @@ pub const fn embedded_mumble_plugin_bytes() -> Option<&'static [u8]> {
     }
 }
 
-/// Host operating system identifier matching `HostOsPlatform` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Host operating system identifier exported to TypeScript as `HostOsPlatform`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum HostOsPlatform {
     /// Microsoft Windows.
@@ -99,8 +100,8 @@ impl HostOsPlatform {
     }
 }
 
-/// IPC connection lifecycle state matching `ConnectionState` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// IPC connection lifecycle state exported to TypeScript as `ConnectionState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
     /// Plugin is actively connected and sending frames or heartbeats.
@@ -111,8 +112,9 @@ pub enum ConnectionState {
     Disconnected,
 }
 
-/// IPC connection snapshot matching `ConnectionStatus` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// IPC connection snapshot exported to TypeScript as `ConnectionStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "ConnectionStatus")]
 pub struct ConnectionStatusDto {
     /// Lifecycle state (`connected` | `reconnecting` | `disconnected`).
     pub state: ConnectionState,
@@ -146,8 +148,9 @@ impl ConnectionStatusDto {
     }
 }
 
-/// Overlay display options matching `OverlayDisplayOptions` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Overlay display options exported to TypeScript as `OverlayDisplayOptions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(rename = "OverlayDisplayOptions")]
 pub struct OverlayDisplayOptionsDto {
     /// Maximum visible subtitle cards/lines.
     pub max_lines: u8,
@@ -173,8 +176,9 @@ impl From<&OverlayStyleSettings> for OverlayDisplayOptionsDto {
     }
 }
 
-/// Partial overlay style patch matching `OverlayStyleUpdateInput` in `tauriBridge.ts`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+/// Partial overlay style patch exported to TypeScript as `OverlayStyleUpdateInput`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
+#[ts(optional_fields)]
 pub struct OverlayStyleUpdateInput {
     /// Updated maximum visible lines.
     pub max_lines: Option<u8>,
@@ -188,8 +192,9 @@ pub struct OverlayStyleUpdateInput {
     pub background_opacity: Option<f32>,
 }
 
-/// Glossary profile summary matching `GlossaryProfileSummary` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Glossary profile summary exported to TypeScript as `GlossaryProfileSummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "GlossaryProfileSummary")]
 pub struct GlossaryProfileSummaryDto {
     /// Stable profile slug ID.
     pub id: String,
@@ -205,11 +210,13 @@ pub struct GlossaryProfileSummaryDto {
     pub enabled: bool,
     /// Optional relative or full file path.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub file_path: Option<String>,
 }
 
-/// Glossary settings state matching `GlossarySettingsState` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Glossary settings state exported to TypeScript as `GlossarySettingsState`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(rename = "GlossarySettingsState")]
 pub struct GlossarySettingsStateDto {
     /// All loaded glossary profiles.
     pub profiles: Vec<GlossaryProfileSummaryDto>,
@@ -221,8 +228,8 @@ pub struct GlossarySettingsStateDto {
     pub glossary_dir: Option<String>,
 }
 
-/// Plugin install status matching `PluginInstallStatus` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Plugin install status exported to TypeScript as `PluginInstallStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginInstallStatus {
     /// Newly installed or updated on disk.
@@ -237,8 +244,9 @@ pub enum PluginInstallStatus {
     Error,
 }
 
-/// Plugin installation result matching `PluginInstallResult` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Plugin installation result exported to TypeScript as `PluginInstallResult`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "PluginInstallResult")]
 pub struct PluginInstallResultDto {
     /// Outcome status code.
     pub status: PluginInstallStatus,
@@ -252,13 +260,14 @@ pub struct PluginInstallResultDto {
     pub is_flatpak: bool,
     /// Flatpak sandbox socket guidance when `is_flatpak == true`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub flatpak_hint: Option<String>,
     /// Human-readable status message.
     pub message: String,
 }
 
-/// Model download lifecycle status matching `ModelDownloadStatus` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Model download lifecycle status exported to TypeScript as `ModelDownloadStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelDownloadStatus {
     /// Download idle.
@@ -273,8 +282,9 @@ pub enum ModelDownloadStatus {
     Failed,
 }
 
-/// Download progress event matching `DownloadProgressEvent` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Download progress event exported to TypeScript as `DownloadProgressEvent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(rename = "DownloadProgressEvent")]
 pub struct DownloadProgressEventDto {
     /// Catalog model ID.
     pub model_id: String,
@@ -288,6 +298,7 @@ pub struct DownloadProgressEventDto {
     pub sha256_verified: bool,
     /// Optional error message when `status == failed`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub error_message: Option<String>,
 }
 
@@ -316,8 +327,9 @@ impl DownloadProgressEventDto {
 
 /// "Is configured" flags for every provider secret. The UI never receives secret values; it can
 /// only write them (`set_provider_secret`) or clear them (`clear_provider_secret`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[allow(clippy::struct_excessive_bools)]
+#[ts(rename = "SecretStatus")]
 pub struct SecretStatusDto {
     /// OpenAI-compatible API key is stored.
     pub openai_api_key: bool,
@@ -348,9 +360,10 @@ impl SecretStatusDto {
 }
 
 /// Whether the configured translation provider could actually be built, matching
-/// `TranslatorStatus` in `app/ui/src/types/kotoha.ts`. Carries user-safe text only (no secrets).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `TranslatorStatus` (generated TypeScript type). Carries user-safe text only (no secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[ts(rename = "TranslatorStatus")]
 pub enum TranslatorStatusDto {
     /// The configured provider is active.
     Ok,
@@ -369,8 +382,9 @@ impl TranslatorStatusDto {
     }
 }
 
-/// Full runtime snapshot matching `AppRuntimeState` in `app/ui/src/types/kotoha.ts`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Full runtime snapshot exported to TypeScript as `AppRuntimeState`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(rename = "AppRuntimeState")]
 pub struct AppRuntimeStateDto {
     /// Active source language code.
     pub src_lang: String,
@@ -396,6 +410,8 @@ pub struct AppRuntimeStateDto {
     pub connection: ConnectionStatusDto,
     /// Recent subtitle cards for initial window hydration.
     pub subtitles: Vec<SubtitleEntry>,
+    /// Selectable model catalog (parsed from the built-in manifest).
+    pub model_catalog: Vec<ModelProfile>,
     /// Whether the first-run setup wizard has been completed.
     pub wizard_completed: bool,
     /// Current host OS platform.
@@ -643,6 +659,7 @@ impl AppState {
             glossary,
             connection,
             subtitles,
+            model_catalog: default_model_catalog(),
             wizard_completed: settings.first_run_completed,
             platform: HostOsPlatform::current(),
             detected_mumble_paths,
