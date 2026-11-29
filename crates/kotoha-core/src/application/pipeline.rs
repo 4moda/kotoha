@@ -97,12 +97,17 @@
 //! - The last `Interim` card of each speaker is tracked under the gate; after a timed-out
 //!   shutdown, `run()` reports every card still open (its worker was aborted mid-utterance) as
 //!   skipped, also within a grace period. It then starts a new epoch on every source (keeping
-//!   the context window), so nothing left over from this run can emit afterwards and a final that
-//!   was never resolved cannot hold back the context window of a later `run()`.
+//!   the context window, into which turns that completed behind a final that never resolved are
+//!   flushed in order), so nothing left over from this run can emit afterwards and a final that
+//!   was never resolved cannot hold back the context window of a later `run()`. Sources are
+//!   fenced independently of each other, so a source whose sink hangs on a report does not keep
+//!   the others from being fenced and reported.
 //!
 //! Whenever a stream is dropped while an utterance is still open (idle timeout, STT error or
 //! panic), the last interim text is emitted as the utterance's final card so that no card stays
-//! stuck in [`SubtitleStage::Interim`].
+//! stuck in [`SubtitleStage::Interim`]. If a speaker's `Interim` card of a new utterance arrives
+//! while the card of an earlier one is still open (its final was lost, e.g. in a worker panic),
+//! the earlier card is reported as skipped first.
 //!
 //! Non-fatal errors are counted in [`PipelineStats`] and logged with `tracing` using only fixed
 //! messages, error kinds ([`CoreError::kind`]) and speaker identifiers, never adapter messages
@@ -447,9 +452,14 @@ impl SourceGate {
     }
 
     /// Records that `entry` (an `Interim` card) is now the open card of its speaker.
-    fn open_interim(&mut self, entry: &SubtitleEntry) {
+    ///
+    /// Returns the speaker's previous open card if it belongs to another utterance: that
+    /// utterance never got a final card (for example its recognizer state was lost in a panic),
+    /// so the caller must resolve it, or nothing would ever take it off the screen.
+    fn open_interim(&mut self, entry: &SubtitleEntry) -> Option<SubtitleEntry> {
         self.open_interims
-            .insert(entry.speaker_key.clone(), entry.clone());
+            .insert(entry.speaker_key.clone(), entry.clone())
+            .filter(|previous| previous.utterance_id != entry.utterance_id)
     }
 
     /// Forgets the open `Interim` card of `utterance_id`, which has just got its final card.
@@ -464,7 +474,8 @@ impl SourceGate {
     }
 
     fn reset(&mut self) {
-        // The open cards go away with `clear_source`, so they need no report.
+        // The open cards go away with `clear_source`, so they need no report; the turns that
+        // `fence` flushes into the context window are cleared with the rest of the history.
         let _cleared = self.fence();
         self.context.clear_history();
     }
@@ -474,12 +485,16 @@ impl SourceGate {
     ///
     /// Every worker, job and translation task of the old epoch becomes stale, so none of them can
     /// emit or record a turn afterwards, and the commit order starts afresh (a job of the old
-    /// epoch that never resolved cannot hold back later turns).
+    /// epoch that never resolved cannot hold back later turns). Turns that completed but were
+    /// still waiting behind such a job enter the context window first, in finalization order:
+    /// the missing ones can no longer resolve, so there is nothing left to wait for.
     fn fence(&mut self) -> Vec<SubtitleEntry> {
+        for turn in std::mem::take(&mut self.completed).into_values().flatten() {
+            self.context.push_turn(turn);
+        }
         self.epoch = self.epoch.wrapping_add(1);
         self.next_seq = 0;
         self.next_commit = 0;
-        self.completed.clear();
         self.open_interims.drain().map(|(_, entry)| entry).collect()
     }
 }
@@ -760,23 +775,37 @@ impl PipelineService {
     /// Runs once every worker has been aborted and the dispatcher has stopped, so no new card can
     /// open; the fence makes sure that a task still finishing a poll on another thread cannot emit
     /// after this either.
+    ///
+    /// Each source is fenced in a task of its own, so a source whose gate or sink hangs does not
+    /// hold up the others: every other source is still fenced and reported within the caller's
+    /// grace period. A source's epoch advances before its first report, so a report that hangs
+    /// in the sink cannot keep the old epoch alive; it holds the gate only until the caller gives
+    /// up, when dropping the `JoinSet` aborts it and releases the gate for the next `run()`.
     async fn fence_sources(&self) {
+        let mut fences = JoinSet::new();
         for shared in self.sources.values() {
-            let mut gate = shared.gate.lock().await;
-            let open = gate.fence();
-            shared.epoch.store(gate.epoch, Ordering::Release);
-            for mut entry in open {
-                entry.stage = SubtitleStage::TranslationFailed;
-                entry.failure_reason = Some(TRANSLATION_SKIPPED_REASON.to_owned());
-                self.stats.synthesized_final();
-                self.stats.translation_skipped();
-                tracing::info!(
-                    utterance_id = entry.utterance_id.0,
-                    "open interim card resolved as skipped at shutdown"
-                );
-                emit_contained(&self.subtitle_sink, entry, &self.stats).await;
+            let shared = Arc::clone(shared);
+            let sink = Arc::clone(&self.subtitle_sink);
+            let stats = self.stats.clone();
+            fences.spawn(async move {
+                let mut gate = shared.gate.lock().await;
+                let open = gate.fence();
+                shared.epoch.store(gate.epoch, Ordering::Release);
+                for entry in open {
+                    tracing::info!(
+                        utterance_id = entry.utterance_id.0,
+                        "open interim card resolved as skipped at shutdown"
+                    );
+                    emit_contained(&sink, skipped_interim(entry, &stats), &stats).await;
+                }
+                drop(gate);
+            });
+        }
+        while let Some(res) = fences.join_next().await {
+            if res.is_err_and(|err| err.is_panic()) {
+                self.stats.task_panic();
+                tracing::error!("fencing a source panicked at shutdown");
             }
-            drop(gate);
         }
     }
 
@@ -1439,8 +1468,17 @@ impl SpeakerWorker {
             };
             if event.is_final {
                 gate.settle_interim(&event.speaker_key, event.utterance_id);
-            } else {
-                gate.open_interim(&entry);
+            } else if let Some(superseded) = gate.open_interim(&entry) {
+                tracing::info!(
+                    utterance_id = superseded.utterance_id.0,
+                    "interim card superseded without a final; resolved as skipped"
+                );
+                emit_contained(
+                    &deps.sink,
+                    skipped_interim(superseded, &deps.stats),
+                    &deps.stats,
+                )
+                .await;
             }
             match permit {
                 None => {}
@@ -1840,6 +1878,15 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
     }
 }
 
+/// Turns an `Interim` card that will never get a final into a skipped final card, and counts it.
+fn skipped_interim(mut entry: SubtitleEntry, stats: &PipelineStatsHandle) -> SubtitleEntry {
+    entry.stage = SubtitleStage::TranslationFailed;
+    entry.failure_reason = Some(TRANSLATION_SKIPPED_REASON.to_owned());
+    stats.synthesized_final();
+    stats.translation_skipped();
+    entry
+}
+
 /// Calls [`SubtitleSink::emit`] so that neither an error nor a panic escapes: both lose this
 /// update only (see "Error policy"). Runs in place, so a caller holding the source gate keeps it.
 async fn emit_contained(
@@ -1853,5 +1900,95 @@ async fn emit_contained(
         stats.sink_error();
         stats.task_panic();
         tracing::error!("subtitle sink panicked in emit");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! In-crate tests for invariants that the public API cannot reach deterministically. The
+    //! pipeline's integration tests live in `tests/application_pipeline_test.rs`.
+
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use crate::domain::TranslationProviderConfig;
+    use crate::infrastructure::{CollectingSubtitleSink, MockTranslator};
+
+    /// The shutdown drain must report a job that is sent, with a permit reserved before the job
+    /// channel was closed, after the buffered jobs have been drained (#67, M3b).
+    ///
+    /// Through the pipeline this needs a worker that is aborted while it is being polled on
+    /// another thread between its `reserve()` and its `send`, a window with no adapter code in
+    /// it. Here the permit is held by a task that sends only once the channel is closed, so the
+    /// drain has to wait for it in `recv()`.
+    #[tokio::test]
+    async fn shutdown_drain_reports_a_job_sent_with_a_permit_reserved_before_close() {
+        let sink = Arc::new(CollectingSubtitleSink::new());
+        let stats = PipelineStatsHandle::default();
+        let dispatcher = TranslationDispatcher {
+            translator_manager: Arc::new(TranslatorManager::new(
+                Arc::new(MockTranslator::new("mock", "[ja] ")),
+                TranslationProviderConfig::Mock {
+                    prefix: String::new(),
+                },
+            )),
+            sink: sink.clone(),
+            stats: stats.clone(),
+            max_concurrent: 1,
+            max_pending: 1,
+            deadline: Duration::from_secs(10),
+        };
+        let source = Arc::new(SourceShared {
+            epoch: AtomicU64::new(0),
+            gate: Mutex::new(SourceGate::new(ContextWindow::new(8))),
+        });
+        let (seq, context) = {
+            let mut gate = source.gate.lock().await;
+            (gate.reserve_seq(), gate.context.snapshot())
+        };
+        let job = TranslationJob {
+            source: Arc::clone(&source),
+            epoch: 0,
+            seq,
+            req: TranslationRequest {
+                utterance_id: UtteranceId(1),
+                speaker_key: SpeakerKey::new("mumble", 1),
+                speaker_name: "speaker".to_owned(),
+                text: "spoken words".to_owned(),
+                src_lang: LanguageCode::new("en").unwrap(),
+                tgt_lang: LanguageCode::new("ja").unwrap(),
+                context,
+            },
+            speaker_name: "speaker".to_owned(),
+            speaker_color: "#000000".to_owned(),
+            timestamp_ms: 0,
+            finalized_at: Instant::now(),
+        };
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let permit = tx.clone().reserve_owned().await.unwrap();
+        let holder = tokio::spawn(async move {
+            while !tx.is_closed() {
+                tokio::task::yield_now().await;
+            }
+            let _sender = permit.send(job);
+        });
+        dispatcher
+            .resolve_all_as_skipped(&mut rx, VecDeque::new(), &mut HashMap::new())
+            .await;
+        holder.await.unwrap();
+
+        let entries = sink.entries().await;
+        assert_eq!(
+            entries.len(),
+            1,
+            "the job sent after close() is reported by the drain"
+        );
+        assert_eq!(entries[0].stage, SubtitleStage::TranslationFailed);
+        assert_eq!(
+            entries[0].failure_reason.as_deref(),
+            Some(TRANSLATION_SKIPPED_REASON)
+        );
+        assert_eq!(stats.snapshot().translations_skipped, 1);
     }
 }

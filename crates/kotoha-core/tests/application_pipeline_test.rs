@@ -2103,8 +2103,9 @@ async fn worker_finishing_its_poll_after_the_shutdown_drain_reports_its_final_as
     assert_eq!(snapshot.translations_skipped, 2);
 }
 
-/// STT engine whose first `accept_audio` call returns an Interim and whose later calls block
-/// (on the blocking pool) until the test releases `latch`.
+/// STT engine whose streams return an Interim from their first `accept_audio` call and block
+/// (on the blocking pool) in every later call until the test releases `latch`. `calls` counts
+/// the `accept_audio` calls of all streams.
 struct InterimThenHangSttEngine {
     calls: Arc<std::sync::atomic::AtomicUsize>,
     latch: Arc<ThreadLatch>,
@@ -2133,6 +2134,7 @@ impl kotoha_core::domain::SttEngine for InterimThenHangSttEngine {
             speaker_key,
             calls: Arc::clone(&self.calls),
             latch: Arc::clone(&self.latch),
+            interim_sent: false,
         }))
     }
 }
@@ -2141,6 +2143,7 @@ struct InterimThenHangSttStream {
     speaker_key: SpeakerKey,
     calls: Arc<std::sync::atomic::AtomicUsize>,
     latch: Arc<ThreadLatch>,
+    interim_sent: bool,
 }
 
 impl kotoha_core::domain::SttStream for InterimThenHangSttStream {
@@ -2149,7 +2152,8 @@ impl kotoha_core::domain::SttStream for InterimThenHangSttStream {
         _samples_16k_mono: &[f32],
         timestamp_ms: u64,
     ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
-        if self.calls.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+        self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+        if !std::mem::replace(&mut self.interim_sent, true) {
             return Ok(vec![kotoha_core::domain::TranscriptEvent {
                 utterance_id: UtteranceId(1),
                 speaker_key: self.speaker_key.clone(),
@@ -2316,4 +2320,352 @@ async fn pipeline_reused_after_an_abandoned_shutdown_keeps_translating_in_order(
     );
     assert_eq!(history[0].original_text, translated[0].src_text);
     assert_eq!(stats.snapshot().shutdown_timeouts, 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Follow-ups from the shutdown review (#67).
+// ---------------------------------------------------------------------------------------------
+
+/// Collecting sink whose `FinalPendingTranslation` emits take `delay` (tokio time) before the
+/// card is recorded.
+struct SlowPendingSink {
+    inner: CollectingSubtitleSink,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl kotoha_core::domain::SubtitleSink for SlowPendingSink {
+    async fn emit(&self, entry: kotoha_core::domain::SubtitleEntry) -> Result<(), CoreError> {
+        if entry.stage == SubtitleStage::FinalPendingTranslation {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.emit(entry).await
+    }
+
+    async fn clear_source(&self, source: &str) -> Result<(), CoreError> {
+        self.inner.clear_source(source).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn translated_card_never_overtakes_its_slow_pending_card() {
+    // The translator returns at once, but showing the pending card takes 200 ms. The job is
+    // queued before that emit starts, so only the source gate, held across the emit, keeps the
+    // Translated card from reaching the sink first.
+    let sink = Arc::new(SlowPendingSink {
+        inner: CollectingSubtitleSink::new(),
+        delay: Duration::from_millis(200),
+    });
+    let pipeline = pipeline_with(
+        Arc::new(MockSttEngine::new(0.005, 1)),
+        Arc::new(MockTranslator::new("mock", "[ja] ")),
+        sink.clone(),
+    );
+    let (_pipeline, result) = run_with_events(pipeline, vec![connected(1), sine_frame(1, 0)]).await;
+    result.expect("run");
+
+    let entries = sink.inner.entries().await;
+    let stages: Vec<SubtitleStage> = entries
+        .iter()
+        .map(|e| e.stage)
+        .filter(|stage| *stage != SubtitleStage::Interim)
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            SubtitleStage::FinalPendingTranslation,
+            SubtitleStage::Translated
+        ],
+        "the translated card is emitted after the pending card of its utterance"
+    );
+}
+
+#[tokio::test]
+async fn hung_interim_report_of_one_source_does_not_keep_another_from_being_fenced() {
+    // Both sources' workers are aborted at the shutdown timeout with an Interim card open, and
+    // the sink never returns from the first skip report. Whichever source that report belongs
+    // to, the other source must still be fenced and get its report, and the hung report must
+    // not keep its source's gate held into the next run.
+    let stt = Arc::new(InterimThenHangSttEngine::new());
+    let calls = Arc::clone(&stt.calls);
+    let latch = Arc::clone(&stt.latch);
+    let sink = Arc::new(HangOnFirstFailureSink {
+        inner: CollectingSubtitleSink::new(),
+        hung: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut pipeline = pipeline_with_config(
+        stt,
+        Arc::new(MockTranslator::new("mock", "[ja] ")),
+        sink.clone(),
+        |c| c.shutdown_timeout = Duration::from_millis(200),
+    );
+    let stats = pipeline.stats_handle();
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move {
+        let result = pipeline.run(rx).await;
+        (pipeline, result)
+    });
+    tx.send(connected_source(1, "a")).await.unwrap();
+    tx.send(connected_source(2, "b")).await.unwrap();
+    tx.send(source_frame(1, "a", 0)).await.unwrap();
+    tx.send(source_frame(2, "b", 0)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while sink.inner.entries().await.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("both Interim cards were emitted");
+    tx.send(source_frame(1, "a", 1)).await.unwrap();
+    tx.send(source_frame(2, "b", 1)).await.unwrap();
+    // Both workers are now stuck in their second STT call.
+    wait_until(|| calls.load(AtomicOrdering::SeqCst) == 4).await;
+    drop(tx);
+    let outcome = task.await;
+    latch.release();
+    let (mut pipeline, result) = outcome.expect("join");
+    result.expect("run 1");
+
+    assert!(
+        sink.hung.load(AtomicOrdering::SeqCst),
+        "one skip report hung"
+    );
+    let entries = sink.inner.entries().await;
+    let interims = entries
+        .iter()
+        .filter(|e| e.stage == SubtitleStage::Interim)
+        .count();
+    assert_eq!(interims, 2, "each source showed one Interim card");
+    let resolved: Vec<_> = entries
+        .iter()
+        .filter(|e| e.stage == SubtitleStage::TranslationFailed)
+        .collect();
+    assert_eq!(
+        resolved.len(),
+        1,
+        "the source whose report did not hang still got its Interim card resolved"
+    );
+    assert_eq!(
+        resolved[0].failure_reason.as_deref(),
+        Some(TRANSLATION_SKIPPED_REASON)
+    );
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.shutdown_timeouts, 1);
+    assert_eq!(
+        snapshot.synthesized_finals, 2,
+        "both open cards were reported, the hung one included"
+    );
+    assert_eq!(snapshot.translations_skipped, 2);
+
+    // Run 2: both sources, including the one whose report hung, translate again.
+    let run_1_len = entries.len();
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { pipeline.run(rx).await });
+    tx.send(connected_source(1, "a")).await.unwrap();
+    tx.send(connected_source(2, "b")).await.unwrap();
+    tx.send(source_frame(1, "a", 2)).await.unwrap();
+    tx.send(source_frame(2, "b", 2)).await.unwrap();
+    drop(tx);
+    task.await.expect("join").expect("run 2");
+
+    let entries = sink.inner.entries().await;
+    for source in ["a", "b"] {
+        let translated = entries_of(&entries[run_1_len..], source)
+            .iter()
+            .filter(|e| e.stage == SubtitleStage::Translated)
+            .count();
+        assert_eq!(translated, 1, "every source translates in the next run");
+    }
+    assert_eq!(stats.snapshot().shutdown_timeouts, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn turn_completed_behind_an_unresolved_final_enters_the_next_runs_context() {
+    // Run 1 has three finals in flight: the first two hang, the third is translated at once but
+    // has to wait for them before it may enter the context window. The shutdown times out and
+    // the sink hangs on the first skip report, so the dispatcher is abandoned before it has
+    // resolved both hung finals. The third turn must not be lost with them: it is part of the
+    // conversation that run 2 translates.
+    let translator = Arc::new(DelayByUtteranceTranslator::new(|id| {
+        if id <= 2 {
+            Duration::from_hours(1)
+        } else {
+            Duration::from_millis(10)
+        }
+    }));
+    let captured = Arc::clone(&translator.captured_requests);
+    let sink = Arc::new(HangOnFirstFailureSink {
+        inner: CollectingSubtitleSink::new(),
+        hung: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pipeline = pipeline_with_config(
+        Arc::new(MockSttEngine::new(0.005, 1)),
+        translator,
+        sink.clone(),
+        |c| {
+            c.max_concurrent_translations = 3;
+            c.translation_deadline = Duration::from_mins(10);
+            c.shutdown_timeout = Duration::from_secs(1);
+        },
+    );
+    let stats = pipeline.stats_handle();
+    let (mut pipeline, result) = run_with_events(
+        pipeline,
+        vec![
+            connected(1),
+            sine_frame(1, 0),
+            sine_frame(1, 1),
+            sine_frame(1, 2),
+        ],
+    )
+    .await;
+    result.expect("run 1");
+    assert!(
+        sink.hung.load(AtomicOrdering::SeqCst),
+        "the skip report of run 1 hung"
+    );
+    assert_eq!(stats.snapshot().shutdown_timeouts, 1);
+    let entries = sink.inner.entries().await;
+    let translated: Vec<_> = entries
+        .iter()
+        .filter(|e| e.stage == SubtitleStage::Translated)
+        .collect();
+    assert_eq!(
+        translated.len(),
+        1,
+        "only the third final of run 1 was translated"
+    );
+    let third_text = translated[0].src_text.clone();
+
+    let (tx, rx) = mpsc::channel(16);
+    let task = tokio::spawn(async move { pipeline.run(rx).await });
+    tx.send(connected(1)).await.unwrap();
+    tx.send(sine_frame(1, 3)).await.unwrap();
+    drop(tx);
+    task.await.expect("join").expect("run 2");
+
+    let requests = captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4);
+    let history: Vec<&str> = requests[3]
+        .context
+        .recent_history
+        .iter()
+        .map(|turn| turn.original_text.as_str())
+        .collect();
+    assert_eq!(
+        history,
+        vec![third_text.as_str()],
+        "the turn completed behind the unresolved finals entered the context window"
+    );
+}
+
+/// STT engine whose streams return an Interim of a new utterance for every speech chunk and
+/// never a final (so each Interim supersedes the previous utterance's card).
+#[derive(Default)]
+struct InterimOnlySttEngine {
+    next_utterance_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl kotoha_core::domain::SttEngine for InterimOnlySttEngine {
+    fn name(&self) -> &'static str {
+        "interim-only-stt"
+    }
+
+    fn create_stream(
+        &self,
+        speaker_key: SpeakerKey,
+        _src_lang: &LanguageCode,
+    ) -> Result<Box<dyn kotoha_core::domain::SttStream>, CoreError> {
+        Ok(Box::new(InterimOnlySttStream {
+            speaker_key,
+            next_utterance_id: Arc::clone(&self.next_utterance_id),
+        }))
+    }
+}
+
+struct InterimOnlySttStream {
+    speaker_key: SpeakerKey,
+    next_utterance_id: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl kotoha_core::domain::SttStream for InterimOnlySttStream {
+    fn accept_audio(
+        &mut self,
+        samples_16k_mono: &[f32],
+        timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        if samples_16k_mono.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id = self.next_utterance_id.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        Ok(vec![kotoha_core::domain::TranscriptEvent {
+            utterance_id: UtteranceId(id),
+            speaker_key: self.speaker_key.clone(),
+            text: format!("words {id}"),
+            is_final: false,
+            timestamp_ms,
+        }])
+    }
+
+    fn flush(
+        &mut self,
+        _timestamp_ms: u64,
+    ) -> Result<Vec<kotoha_core::domain::TranscriptEvent>, CoreError> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn interim_card_superseded_without_a_final_is_resolved() {
+    // Utterance 1 never gets a final: the speaker's next Interim belongs to utterance 2. The card
+    // of utterance 1 must be resolved instead of staying on screen untracked.
+    let sink = Arc::new(CollectingSubtitleSink::new());
+    let pipeline = pipeline_with(
+        Arc::new(InterimOnlySttEngine::default()),
+        Arc::new(MockTranslator::new("mock", "[ja] ")),
+        sink.clone(),
+    );
+    let stats = pipeline.stats_handle();
+    let (_pipeline, result) = run_with_events(
+        pipeline,
+        vec![connected(1), sine_frame(1, 0), sine_frame(1, 1)],
+    )
+    .await;
+    result.expect("run");
+
+    let entries = sink.entries().await;
+    let stages_of = |id: u64| -> Vec<SubtitleStage> {
+        entries
+            .iter()
+            .filter(|e| e.utterance_id == UtteranceId(id))
+            .map(|e| e.stage)
+            .collect()
+    };
+    assert_eq!(
+        stages_of(1),
+        vec![SubtitleStage::Interim, SubtitleStage::TranslationFailed],
+        "the superseded card is resolved"
+    );
+    let superseded = entries
+        .iter()
+        .find(|e| e.utterance_id == UtteranceId(1) && e.stage == SubtitleStage::TranslationFailed)
+        .expect("resolution of utterance 1");
+    assert_eq!(
+        superseded.failure_reason.as_deref(),
+        Some(TRANSLATION_SKIPPED_REASON)
+    );
+    assert_eq!(superseded.src_text, "words 1");
+    assert_eq!(
+        stages_of(2),
+        vec![
+            SubtitleStage::Interim,
+            SubtitleStage::FinalPendingTranslation,
+            SubtitleStage::Translated
+        ],
+        "the open utterance is finalized and translated at shutdown as before"
+    );
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.synthesized_finals, 2);
+    assert_eq!(snapshot.translations_skipped, 1);
+    assert_eq!(snapshot.shutdown_timeouts, 0);
 }
