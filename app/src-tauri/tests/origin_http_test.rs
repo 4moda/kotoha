@@ -10,16 +10,16 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use kotoha_app_lib::state::AppState;
 use kotoha_core::domain::{
     LanguageCode, ProviderSecretKind, SpeakerKey, TranslateContext, TranslationProviderConfig,
     TranslationRequest, UtteranceId,
 };
-use support::{store_on, FakeKeychain};
+use support::{store_on, unique_temp_dir, FakeKeychain};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -28,17 +28,19 @@ const KEY: &str = "sk-origin-e2e-never-leak";
 const KEY_REF: &str = "translation.openai_compatible.api_key";
 const ORIGIN_REF: &str = "translation.openai_compatible.api_key_origin";
 
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos))
-}
-
 /// What the local server saw in the single request it served.
 struct Captured {
     path: String,
     authorization: Option<String>,
+}
+
+/// Awaits the request the one-shot server saw, failing (instead of hanging the whole test run)
+/// when nothing ever connected to it.
+async fn await_request(rx: oneshot::Receiver<Captured>) -> Captured {
+    tokio::time::timeout(Duration::from_secs(15), rx)
+        .await
+        .expect("the local server received no request in time")
+        .expect("the local server task ended without reporting a request")
 }
 
 /// Serves exactly one OpenAI-style chat completion on 127.0.0.1 and reports the request.
@@ -167,7 +169,7 @@ async fn startup_request(stored: StoredOrigin) -> Captured {
         .await
         .expect("the local server answers every request");
     assert_eq!(result.translated_text, "こんにちは");
-    let captured = rx.await.unwrap();
+    let captured = await_request(rx).await;
     assert_eq!(captured.path, "/v1/chat/completions");
     let _ = fs::remove_dir_all(&data_dir);
     captured
@@ -237,14 +239,14 @@ async fn origin_is_checked_against_the_config_passed_to_create() {
     let bound = factory.create(&openai_config(bound_port)).unwrap();
     bound.translate(request()).await.unwrap();
     assert!(
-        carries_key(&bound_rx.await.unwrap()),
+        carries_key(&await_request(bound_rx).await),
         "the key must be sent to the origin it was stored for"
     );
 
     let other = factory.create(&openai_config(other_port)).unwrap();
     other.translate(request()).await.unwrap();
     assert!(
-        other_rx.await.unwrap().authorization.is_none(),
+        await_request(other_rx).await.authorization.is_none(),
         "the same factory must not send the key to another origin"
     );
 
@@ -268,7 +270,7 @@ async fn key_entered_at_runtime_is_sent_after_the_rebuild() {
         .translate(request())
         .await
         .unwrap();
-    let captured = rx.await.unwrap();
+    let captured = await_request(rx).await;
     assert!(
         carries_key(&captured),
         "a key entered for the active origin must be sent"
