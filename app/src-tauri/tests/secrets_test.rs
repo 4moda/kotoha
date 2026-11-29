@@ -8,9 +8,7 @@
 mod support;
 
 use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use kotoha_app_lib::secrets::{
     openai_key_origin_mismatch_notice, AppSecretStore, OriginBoundSecrets,
@@ -22,16 +20,9 @@ use kotoha_core::domain::{
     TranslationProviderConfig, MAX_SECRET_KEY_LEN, MAX_SECRET_URL_LEN,
 };
 use kotoha_setup::LEGACY_SECRETS_LOCKED_MESSAGE;
-use support::{store_on, FakeKeychain};
+use support::{store_on, unique_temp_dir, FakeKeychain};
 
 const OPENAI_KEY: &str = "sk-keychain-test-never-leak";
-
-fn unique_temp_dir(prefix: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos))
-}
 
 fn openai_config(base_url: &str) -> TranslationProviderConfig {
     TranslationProviderConfig::OpenAiCompatible {
