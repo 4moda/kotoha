@@ -16,7 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kotoha_app_lib::state::AppState;
 use kotoha_core::domain::{
-    LanguageCode, ProviderSecretKind, SpeakerKey, TranslateContext, TranslationRequest, UtteranceId,
+    LanguageCode, ProviderSecretKind, SpeakerKey, TranslateContext, TranslationProviderConfig,
+    TranslationRequest, UtteranceId,
 };
 use support::{store_on, FakeKeychain};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -210,6 +211,44 @@ async fn key_is_not_sent_when_only_the_port_differs() {
         captured.authorization.is_none(),
         "no Authorization header may reach another port"
     );
+}
+
+fn openai_config(port: u16) -> TranslationProviderConfig {
+    TranslationProviderConfig::OpenAiCompatible {
+        base_url: format!("http://127.0.0.1:{port}/v1"),
+        model: "test-model".to_owned(),
+        timeout_ms: 5000,
+    }
+}
+
+#[tokio::test]
+async fn origin_is_checked_against_the_config_passed_to_create() {
+    // One factory serves two configs: the key is bound to `bound`'s origin only.
+    let (bound_port, bound_rx) = one_shot_server().await;
+    let (other_port, other_rx) = one_shot_server().await;
+    let data_dir = unique_temp_dir("kotoha_origin_e2e_create");
+    write_openai_settings(&data_dir, &format!("http://127.0.0.1:{bound_port}/v1"));
+    let fake = FakeKeychain::new();
+    fake.insert_raw(KEY_REF, KEY);
+    fake.insert_raw(ORIGIN_REF, &format!("http://127.0.0.1:{bound_port}"));
+    let state = AppState::with_secret_store(&data_dir, store_on(&fake)).unwrap();
+    let factory = state.translator_factory();
+
+    let bound = factory.create(&openai_config(bound_port)).unwrap();
+    bound.translate(request()).await.unwrap();
+    assert!(
+        carries_key(&bound_rx.await.unwrap()),
+        "the key must be sent to the origin it was stored for"
+    );
+
+    let other = factory.create(&openai_config(other_port)).unwrap();
+    other.translate(request()).await.unwrap();
+    assert!(
+        other_rx.await.unwrap().authorization.is_none(),
+        "the same factory must not send the key to another origin"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
 }
 
 #[tokio::test]

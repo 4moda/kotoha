@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kotoha_app_lib::secrets::{
-    AppSecretStore, OriginBoundSecrets, OPENAI_KEY_ORIGIN_MISMATCH_NOTICE,
-    SECRETS_NOT_PERSISTED_NOTICE,
+    openai_key_origin_mismatch_notice, AppSecretStore, OriginBoundSecrets,
+    OPENAI_KEY_UNRECOGNISED_BASE_URL_NOTICE, SECRETS_NOT_PERSISTED_NOTICE,
 };
 use kotoha_app_lib::state::AppState;
 use kotoha_core::domain::{
@@ -208,7 +208,17 @@ async fn openai_key_is_stored_with_its_origin_and_mismatch_at_startup_is_reporte
     assert!(!snap.secrets.openai_api_key);
     assert!(!state.secret_status().await.openai_api_key);
     let notice = snap.settings_notice.expect("origin mismatch notice");
-    assert!(notice.contains(OPENAI_KEY_ORIGIN_MISMATCH_NOTICE));
+    assert!(notice.contains(&openai_key_origin_mismatch_notice(
+        "https://evil.example/v1"
+    )));
+    assert!(
+        notice.contains("https://evil.example"),
+        "the notice must name the current target host"
+    );
+    assert!(
+        !notice.contains(OPENAI_KEY),
+        "the notice must not contain the key"
+    );
     let json = serde_json::to_string(&snap.provider).unwrap();
     assert!(!json.contains(OPENAI_KEY));
 
@@ -499,4 +509,234 @@ async fn openai_key_cannot_be_stored_for_an_unparseable_base_url() {
     assert!(!state.secret_status().await.openai_api_key);
 
     let _ = fs::remove_dir_all(&data_dir);
+}
+
+const KEY_REF: &str = "translation.openai_compatible.api_key";
+const ORIGIN_REF: &str = "translation.openai_compatible.api_key_origin";
+const GAS_ENDPOINT_REF: &str = "translation.gas_webhook.endpoint_url";
+const GAS_TOKEN_REF: &str = "translation.gas_webhook.bearer_token";
+
+/// `true` if any regular file in `dir` contains `needle`.
+fn any_file_contains(dir: &std::path::Path, needle: &str) -> bool {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .any(|e| {
+            fs::read_to_string(e.path())
+                .unwrap_or_default()
+                .contains(needle)
+        })
+}
+
+/// `true` if the file at `path` still has exactly the bytes `original` (never prints them).
+fn file_is_unchanged(path: &std::path::Path, original: &[u8]) -> bool {
+    fs::read(path).is_ok_and(|now| now == original)
+}
+
+fn file_count(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .count()
+}
+
+#[tokio::test]
+async fn legacy_keys_stay_in_the_file_when_the_keychain_is_unavailable() {
+    let data_dir = unique_temp_dir("kotoha_secret_legacy_no_keychain");
+    write_settings(
+        &data_dir,
+        &serde_json::json!({
+            "type": "openai_compatible", "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4o-mini", "api_key": OPENAI_KEY, "timeout_ms": 5000
+        }),
+    );
+    let settings_path = data_dir.join("kotoha-settings.json");
+    let original = fs::read(&settings_path).unwrap();
+
+    let state =
+        AppState::with_secret_store(&data_dir, AppSecretStore::open(FakeKeychain::unavailable()))
+            .unwrap();
+    let snap = state.snapshot().await;
+    // The key works for this session ...
+    assert!(snap.secrets.openai_api_key);
+    // ... the file still holds the only durable copy, byte for byte ...
+    assert!(
+        file_is_unchanged(&settings_path, &original),
+        "the settings file must be left unchanged"
+    );
+    assert_eq!(file_count(&data_dir), 1, "no backup or copy may be written");
+    // ... and the user is told, without the value.
+    let notice = snap.settings_notice.expect("retention notice");
+    assert!(notice.contains("left in the settings file"));
+    assert!(notice.contains(SECRETS_NOT_PERSISTED_NOTICE));
+    assert!(
+        !notice.contains(OPENAI_KEY),
+        "the notice must not contain the key"
+    );
+
+    // A later save must not drop the plaintext either.
+    let err = state
+        .switch_translation_provider(openai_config("https://api.openai.com/v2"), None, None)
+        .await
+        .expect_err("saving is blocked while the file holds the only copy");
+    assert!(err.contains("cannot be saved"));
+    assert!(
+        !err.contains(OPENAI_KEY),
+        "the error must not contain the key"
+    );
+    assert!(
+        file_is_unchanged(&settings_path, &original),
+        "the settings file must be left unchanged"
+    );
+    drop(state);
+
+    // Once the keychain is available, the key moves there and the file is rewritten.
+    let fake = FakeKeychain::new();
+    let state = AppState::with_secret_store(&data_dir, store_on(&fake)).unwrap();
+    assert!(state.snapshot().await.secrets.openai_api_key);
+    assert!(
+        fake.get_raw(KEY_REF).as_deref() == Some(OPENAI_KEY),
+        "the key must be migrated into the keychain"
+    );
+    assert!(
+        !any_file_contains(&data_dir, OPENAI_KEY),
+        "the rewritten settings file must not contain the legacy key"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn over_long_legacy_values_are_not_migrated_and_stay_in_the_file() {
+    let data_dir = unique_temp_dir("kotoha_secret_legacy_too_long");
+    let too_long = format!("OVERCAP{}", "K".repeat(MAX_SECRET_KEY_LEN));
+    write_settings(
+        &data_dir,
+        &serde_json::json!({
+            "type": "deep_l", "api_key": too_long,
+            "use_free_endpoint": true, "timeout_ms": 5000
+        }),
+    );
+    let settings_path = data_dir.join("kotoha-settings.json");
+    let original = fs::read(&settings_path).unwrap();
+
+    let fake = FakeKeychain::new();
+    let state = AppState::with_secret_store(&data_dir, store_on(&fake)).unwrap();
+    let snap = state.snapshot().await;
+    assert!(
+        fake.get_raw("translation.deepl.api_key").is_none(),
+        "an over-long value must not reach the keychain"
+    );
+    assert!(!snap.secrets.deepl_api_key);
+    // The rest of the settings is still used.
+    assert!(matches!(
+        snap.provider,
+        TranslationProviderConfig::DeepL { .. }
+    ));
+    assert!(
+        file_is_unchanged(&settings_path, &original),
+        "the settings file must be left unchanged"
+    );
+    assert_eq!(file_count(&data_dir), 1, "no backup or copy may be written");
+    let notice = snap.settings_notice.expect("over-long notice");
+    assert!(notice.contains("longer than Kotoha accepts"));
+    assert!(
+        !notice.contains("OVERCAP"),
+        "the notice must not echo the value"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn failed_origin_write_during_migration_deletes_the_migrated_key() {
+    let data_dir = unique_temp_dir("kotoha_secret_migration_origin_fail");
+    write_settings(
+        &data_dir,
+        &serde_json::json!({
+            "type": "openai_compatible", "base_url": "https://api.openai.com/v1",
+            "model": "gpt-4o-mini", "api_key": OPENAI_KEY, "timeout_ms": 5000
+        }),
+    );
+    let fake = FakeKeychain::new();
+    // A stale origin record from earlier, and the origin entry cannot be written.
+    fake.insert_raw(ORIGIN_REF, "https://api.openai.com");
+    fake.fail_writes_to_after(ORIGIN_REF, 0);
+
+    let state = AppState::with_secret_store(&data_dir, store_on(&fake))
+        .expect("a failed migration must not abort startup");
+    assert!(
+        fake.get_raw(KEY_REF).is_none(),
+        "the migrated key must be deleted when its origin cannot be recorded"
+    );
+    let snap = state.snapshot().await;
+    assert!(!snap.secrets.openai_api_key);
+    let notice = snap.settings_notice.expect("re-enter notice");
+    assert!(notice.contains("re-enter"));
+    assert!(
+        !notice.contains(OPENAI_KEY),
+        "the notice must not contain the key"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn failed_restore_of_the_updated_secret_clears_its_dependents() {
+    let data_dir = unique_temp_dir("kotoha_secret_rollback_pairing");
+    let fake = FakeKeychain::new();
+    let state = AppState::with_secret_store(&data_dir, store_on(&fake)).unwrap();
+    state
+        .switch_translation_provider(
+            TranslationProviderConfig::GasWebhook { timeout_ms: 5_000 },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    state
+        .set_provider_secret(
+            ProviderSecretKind::GasEndpointUrl,
+            "https://script.google.com/macros/s/PAIR-OK/exec".to_owned(),
+        )
+        .await
+        .unwrap();
+    state
+        .set_provider_secret(ProviderSecretKind::GasBearerToken, "pair-token".to_owned())
+        .await
+        .unwrap();
+    assert!(fake.get_raw(GAS_TOKEN_REF).is_some());
+
+    // Storing the invalid endpoint succeeds, writing the old endpoint back fails.
+    fake.fail_writes_to_after(GAS_ENDPOINT_REF, 1);
+    state
+        .set_provider_secret(
+            ProviderSecretKind::GasEndpointUrl,
+            "ftp://script.google.com/macros/s/PAIR-BAD/exec".to_owned(),
+        )
+        .await
+        .expect_err("invalid scheme");
+    // The new endpoint stayed, so the old token must not be written back next to it.
+    assert!(
+        fake.get_raw(GAS_TOKEN_REF).is_none(),
+        "the old dependent secret must not be paired with the new value"
+    );
+
+    let _ = fs::remove_dir_all(&data_dir);
+}
+
+#[test]
+fn origin_mismatch_notice_names_only_the_target_origin() {
+    let notice = openai_key_origin_mismatch_notice("https://Evil.Example:8443/v1/hidden-path");
+    assert!(notice.contains("https://evil.example:8443"));
+    assert!(
+        !notice.contains("hidden-path"),
+        "the notice must not quote the URL path"
+    );
+    assert_eq!(
+        openai_key_origin_mismatch_notice("https://user@evil.example/v1"),
+        OPENAI_KEY_UNRECOGNISED_BASE_URL_NOTICE
+    );
 }

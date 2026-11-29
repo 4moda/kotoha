@@ -100,6 +100,15 @@ pub trait SecretWriter: SecretStore {
 
     /// Deletes the value under `secret_ref` (idempotent when absent).
     fn delete(&self, secret_ref: &SecretRef) -> Result<(), CoreError>;
+
+    /// `true` when values written here survive a restart of the application.
+    ///
+    /// Callers that move a secret out of another copy (the legacy settings migration) keep that
+    /// copy when this is `false`, so the value is not lost. The default is `true`; the desktop
+    /// app's memory-only fallback returns `false`.
+    fn persists_across_restarts(&self) -> bool {
+        true
+    }
 }
 
 /// Factory constructing a [`Translator`] instance from a runtime [`TranslationProviderConfig`].

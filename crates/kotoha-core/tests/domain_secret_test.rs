@@ -271,6 +271,45 @@ fn url_origin_fails_closed_on_ambiguous_authorities() {
     }
 }
 
+/// Pins the intended (fail-closed) behaviour: spelling variants of the same server are not
+/// normalised, so they count as different origins and the key must be re-entered.
+#[test]
+fn url_origin_does_not_normalise_spelling_variants() {
+    use kotoha_core::domain::url_origin;
+
+    let variants: [(&str, &str); 5] = [
+        // Explicit default port vs. none.
+        (
+            "https://api.example.com:443/v1",
+            "https://api.example.com/v1",
+        ),
+        ("http://api.example.com:80/v1", "http://api.example.com/v1"),
+        // Trailing dot of a fully qualified name.
+        ("https://api.example.com./v1", "https://api.example.com/v1"),
+        // IPv6 spellings of the same address.
+        ("http://[0:0:0:0:0:0:0:1]:8080/v1", "http://[::1]:8080/v1"),
+        (
+            "http://[::ffff:127.0.0.1]:8080/v1",
+            "http://127.0.0.1:8080/v1",
+        ),
+    ];
+    for (stored_for, current) in variants {
+        let stored = url_origin(stored_for).expect("parseable");
+        let now = url_origin(current).expect("parseable");
+        assert_ne!(stored, now, "variants must stay distinct origins");
+        assert!(
+            !openai_key_origin_matches(Some(&Secret::new(stored)), current),
+            "a spelling variant must not match the recorded origin"
+        );
+    }
+
+    // Only ASCII case is folded (scheme and host are case-insensitive).
+    assert_eq!(
+        url_origin("HTTP://[::ABCD]:8080/v1"),
+        url_origin("http://[::abcd]:8080/v1")
+    );
+}
+
 #[test]
 fn unchanged_but_unparseable_base_url_keeps_the_key() {
     // Nothing changed, so there is no new destination to protect against.

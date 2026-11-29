@@ -2,7 +2,8 @@
 //!
 //! Settings contain no secrets at all (see `kotoha_core::domain::SecretStore`), so they are
 //! serialized as-is. Settings files written by older builds that embedded plaintext keys are
-//! migrated on load: the values move into the secret store and the file is rewritten.
+//! migrated on load: the values move into the secret store and the file is rewritten (unless
+//! the store does not persist or a value is over its cap; the plaintext is then left in place).
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
@@ -267,26 +268,31 @@ impl FileSettingsStore {
     /// `endpoint_url` values inside `translation_provider`. Those values are moved into
     /// `secrets` (placeholders and empty values are dropped) and the file is rewritten in the
     /// current secret-free shape, so loading never fails because of the legacy layout.
+    ///
+    /// The file is **not** rewritten (the plaintext stays where it already was) when `secrets`
+    /// does not survive a restart ([`SecretWriter::persists_across_restarts`]) or when a value
+    /// is longer than its cap (nothing is migrated then). [`Self::load_or_recover`] reports
+    /// both cases and blocks saving, so a later save cannot drop the plaintext either.
     pub fn load(&self, secrets: &dyn SecretWriter) -> Result<AppSettings, SetupError> {
         let raw = match fs::read_to_string(&self.settings_path) {
             Ok(contents) => contents,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(AppSettings::default()),
             Err(err) => return Err(SetupError::Io(err)),
         };
-        let (loaded, migrated) = self.parse_settings(&raw, secrets)?;
-        if migrated {
+        let (loaded, migration) = self.parse_settings(&raw, secrets)?;
+        if migration.needs_rewrite() {
             self.save(&loaded)?;
         }
         Ok(loaded)
     }
 
-    /// Parses, migrates legacy secrets of and validates `raw`. Returns the settings and whether
-    /// legacy plaintext fields were present (the file then needs rewriting).
+    /// Parses, migrates legacy secrets of and validates `raw`. Returns the settings and the
+    /// legacy migration outcome (whether the file needs rewriting or must be kept).
     fn parse_settings(
         &self,
         raw: &str,
         secrets: &dyn SecretWriter,
-    ) -> Result<(AppSettings, bool), SetupError> {
+    ) -> Result<(AppSettings, LegacyMigration), SetupError> {
         let corrupted = |err: serde_json::Error| {
             SetupError::InvalidConfig(format!(
                 "corrupted settings JSON at '{}': {err}",
@@ -294,10 +300,10 @@ impl FileSettingsStore {
             ))
         };
         let mut value: serde_json::Value = serde_json::from_str(raw).map_err(corrupted)?;
-        let migrated = migrate_legacy_provider_secrets(&mut value, secrets)?;
+        let migration = migrate_legacy_provider_secrets(&mut value, secrets)?;
         let loaded: AppSettings = serde_json::from_value(value).map_err(corrupted)?;
         loaded.validate()?;
-        Ok((loaded, migrated))
+        Ok((loaded, migration))
     }
 }
 
@@ -309,8 +315,10 @@ pub struct SettingsLoadOutcome {
     /// User-safe notice (no file contents or secrets) when the stored file was unusable.
     pub notice: Option<String>,
     /// `true` when the existing file could neither be used nor safely set aside (unreadable, or
-    /// the backup/removal failed). The caller must then **not** save settings, or it would
-    /// overwrite a file the user may still be able to recover.
+    /// the backup/removal failed), or when it still holds legacy plaintext secrets that could
+    /// not be moved safely (no persistent secret store, or a value over its length cap). The
+    /// caller must then **not** save settings, or it would overwrite a file the user may still
+    /// be able to recover, or drop the only copy of a key.
     pub save_blocked: bool,
 }
 
@@ -337,6 +345,8 @@ impl FileSettingsStore {
     ///
     /// - A file that cannot be *read* (I/O or permission error, possibly transient) is left
     ///   untouched: defaults are returned with `save_blocked = true` and a notice.
+    /// - A legacy file whose plaintext secrets cannot be moved safely (see [`Self::load`]) is
+    ///   left untouched: its settings are returned with `save_blocked = true` and a notice.
     /// - A file that was read but is corrupt, not valid JSON, out of range, written by a newer
     ///   version (unknown shape) or fails secret migration is copied to a uniquely named
     ///   `<file>.bak-<unix-seconds>[-<n>]` with secret fields scrubbed, then removed; defaults are
@@ -360,10 +370,20 @@ impl FileSettingsStore {
         };
 
         match self.parse_settings(&raw, secrets) {
-            Ok((loaded, migrated)) => {
-                let notice = (migrated && self.save(&loaded).is_err()).then(|| {
-                    "Legacy settings were loaded but the file could not be rewritten.".to_owned()
-                });
+            Ok((loaded, migration)) => {
+                if let Some(retention) = migration.retained {
+                    // The file keeps the only copy of a plaintext value: never overwrite it.
+                    return SettingsLoadOutcome {
+                        settings: loaded,
+                        notice: Some(retention.notice().to_owned()),
+                        save_blocked: true,
+                    };
+                }
+                let notice =
+                    (migration.needs_rewrite() && self.save(&loaded).is_err()).then(|| {
+                        "Legacy settings were loaded but the file could not be rewritten."
+                            .to_owned()
+                    });
                 SettingsLoadOutcome::ok(loaded, notice)
             }
             Err(_) => match self.set_aside_unusable_file(&raw) {
@@ -464,17 +484,73 @@ fn scrub_secrets_for_backup(raw: &str) -> String {
     "{\"_kotoha_backup_note\": \"original settings file was not valid JSON; its content was omitted from this backup so that no secret is copied\"}".to_owned()
 }
 
+/// Why a settings file holding legacy plaintext secrets was left unchanged on load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyRetention {
+    /// The secret store does not survive a restart (no OS keychain): rewriting the file would
+    /// lose the only durable copy of the keys.
+    NotPersistent,
+    /// A value is longer than its cap ([`ProviderSecretKind::max_len`]) and cannot be stored.
+    OverLengthCap,
+}
+
+impl LegacyRetention {
+    /// User-safe notice (fixed text, never a value or a file excerpt).
+    const fn notice(self) -> &'static str {
+        match self {
+            Self::NotPersistent => {
+                "API keys saved by an older version of Kotoha were found in the settings file. \
+                 The OS keychain is not available, so they are used for this session only and \
+                 were left in the settings file so that they are not lost. Settings changes will \
+                 not be saved until the OS keychain is available and Kotoha is restarted (the \
+                 keys are then moved into the keychain)."
+            }
+            Self::OverLengthCap => {
+                "The settings file saved by an older version of Kotoha contains an API key, \
+                 token or URL that is longer than Kotoha accepts, so no key was moved into the \
+                 OS keychain and the file was left unchanged. Settings changes will not be saved \
+                 until you shorten or remove that value in the settings file and restart Kotoha."
+            }
+        }
+    }
+}
+
+/// Outcome of [`migrate_legacy_provider_secrets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LegacyMigration {
+    /// Legacy secret fields were present (the parsed settings no longer contain them).
+    found: bool,
+    /// When set, the file must not be rewritten: it keeps the only copy of a plaintext value.
+    retained: Option<LegacyRetention>,
+}
+
+impl LegacyMigration {
+    /// `true` when the file should be rewritten in the current secret-free shape.
+    const fn needs_rewrite(self) -> bool {
+        self.found && self.retained.is_none()
+    }
+}
+
 /// Moves legacy plaintext secret fields out of `translation_provider` into `secrets`.
-/// Returns `true` if any legacy field was present (the caller then rewrites the file).
+///
+/// The fields are always removed from `value` (the in-memory settings never carry them). Every
+/// value is checked against its length cap first: if any is too long, nothing is written and
+/// the file must be kept as is ([`LegacyRetention::OverLengthCap`]). When `secrets` does not
+/// survive a restart, the values are used for this session only and the file is kept as well
+/// ([`LegacyRetention::NotPersistent`]).
 fn migrate_legacy_provider_secrets(
     value: &mut serde_json::Value,
     secrets: &dyn SecretWriter,
-) -> Result<bool, SetupError> {
+) -> Result<LegacyMigration, SetupError> {
+    let mut outcome = LegacyMigration {
+        found: false,
+        retained: None,
+    };
     let Some(provider) = value
         .get_mut("translation_provider")
         .and_then(serde_json::Value::as_object_mut)
     else {
-        return Ok(false);
+        return Ok(outcome);
     };
     let kind = provider
         .get("type")
@@ -510,25 +586,68 @@ fn migrate_legacy_provider_secrets(
         ],
     };
 
-    let mut migrated = false;
     // Endpoint first, so a legacy bearer token written afterwards is not cleared by the
     // "new endpoint invalidates the token" rule applied by the application layer.
+    let mut pending: Vec<(ProviderSecretKind, Secret)> = Vec::new();
     for (field, target) in mappings.iter().rev() {
         let Some(old) = provider.remove(*field) else {
             continue;
         };
-        migrated = true;
+        outcome.found = true;
         let text = old.as_str().map(str::trim).unwrap_or_default();
         if let Some(kind) = target {
             if !text.is_empty() && text != LEGACY_SECRET_SENTINEL {
-                secrets.set(&kind.secret_ref(), Secret::new(text))?;
-                if *kind == ProviderSecretKind::OpenAiApiKey {
-                    bind_openai_key_origin(provider, secrets)?;
-                }
+                pending.push((*kind, Secret::new(text)));
             }
         }
     }
-    Ok(migrated)
+
+    // Check every cap before writing anything, so an over-long value never leaves a partial
+    // migration behind and the plaintext stays where it was.
+    if pending
+        .iter()
+        .any(|(kind, secret)| secret.expose().len() > kind.max_len())
+    {
+        eprintln!(
+            "warning: a legacy provider secret in the settings file exceeds the length limit; \
+             nothing was migrated and the settings file was left unchanged"
+        );
+        outcome.retained = Some(LegacyRetention::OverLengthCap);
+        return Ok(outcome);
+    }
+
+    for (kind, secret) in pending {
+        secrets.set(&kind.secret_ref(), secret)?;
+        if kind == ProviderSecretKind::OpenAiApiKey {
+            if let Err(err) = bind_openai_key_origin(provider, secrets) {
+                discard_unbound_openai_key(secrets);
+                return Err(err);
+            }
+        }
+    }
+
+    if outcome.found && !secrets.persists_across_restarts() {
+        eprintln!(
+            "warning: the OS keychain is unavailable; legacy provider secrets are used for this \
+             session only and the settings file was left unchanged"
+        );
+        outcome.retained = Some(LegacyRetention::NotPersistent);
+    }
+    Ok(outcome)
+}
+
+/// Fails closed after the origin of a just-migrated OpenAI-compatible key could not be
+/// recorded: the key is deleted so it can never be paired with a stale origin record. The
+/// origin record is removed as well (best effort); either deletion alone makes the key unusable.
+fn discard_unbound_openai_key(secrets: &dyn SecretWriter) {
+    let key_deleted = secrets.delete(&SecretRef::openai_api_key()).is_ok();
+    let origin_deleted = secrets.delete(&SecretRef::openai_api_key_origin()).is_ok();
+    if !key_deleted && !origin_deleted {
+        eprintln!(
+            "warning: a migrated provider secret could not be removed after a failed migration; \
+             please clear and re-enter it"
+        );
+    }
 }
 
 /// Records the origin of the legacy `base_url` next to a migrated OpenAI-compatible key, so the

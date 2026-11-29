@@ -21,14 +21,14 @@ use kotoha_setup::{
     PluginInstallOutcome, TargetPlatform,
 };
 use kotoha_translate_http::HttpTranslatorFactory;
-use kotoha_translate_local::{CompositeTranslatorFactory, LocalNmtTranslatorFactory};
+use kotoha_translate_local::LocalNmtTranslatorFactory;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::spawn_blocking;
 
 use crate::secrets::{
-    openai_key_origin_mismatch, AppSecretStore, OriginBoundSecrets,
-    OPENAI_KEY_ORIGIN_MISMATCH_NOTICE,
+    openai_key_origin_mismatch, openai_key_origin_mismatch_notice, AppSecretStore,
+    OriginBoundSecrets,
 };
 
 /// Maximum number of recent subtitle entries kept in memory for initial UI hydration.
@@ -473,11 +473,7 @@ impl AppState {
             eprintln!("removed {removed} stale model download file(s)");
         }
 
-        let factory = build_composite_factory(
-            &models_root_dir,
-            secret_store.clone(),
-            &settings.translation_provider,
-        );
+        let factory = build_translator_factory(&models_root_dir, secret_store.clone());
         let (translator, status): (Arc<dyn Translator>, TranslatorStatusDto) =
             match factory.create(&settings.translation_provider) {
                 Ok(translator) => (translator, TranslatorStatusDto::Ok),
@@ -582,18 +578,15 @@ impl AppState {
         &self.default_glossary_dir
     }
 
-    /// Builds a [`CompositeTranslatorFactory`] targeting `self.models_root_dir` that resolves
-    /// provider secrets from this state's secret store for `config` (the OpenAI-compatible key
-    /// only when its recorded origin matches `config`'s `base_url`).
+    /// Builds the translator factory targeting `self.models_root_dir` that resolves provider
+    /// secrets from this state's secret store. The OpenAI-compatible key is handed out only when
+    /// its recorded origin matches the `base_url` of the config passed to `create` (checked at
+    /// `create` time, for that config).
     #[must_use]
-    pub fn translator_factory(
-        &self,
-        config: &TranslationProviderConfig,
-    ) -> Arc<CompositeTranslatorFactory> {
-        Arc::new(build_composite_factory(
+    pub fn translator_factory(&self) -> Arc<dyn TranslatorFactory> {
+        Arc::new(build_translator_factory(
             &self.models_root_dir,
             self.secret_store.clone(),
-            config,
         ))
     }
 
@@ -605,11 +598,18 @@ impl AppState {
 
     /// All notices for the UI (settings recovery, secret persistence, key origin), joined.
     fn combined_notice(&self, config: &TranslationProviderConfig) -> Option<String> {
+        let origin_notice = match config {
+            TranslationProviderConfig::OpenAiCompatible { base_url, .. }
+                if openai_key_origin_mismatch(self.secret_store.as_ref(), config) =>
+            {
+                Some(openai_key_origin_mismatch_notice(base_url))
+            }
+            _ => None,
+        };
         let notices: Vec<&str> = [
             self.settings_notice.as_deref(),
             self.secret_store.persistence_notice(),
-            openai_key_origin_mismatch(self.secret_store.as_ref(), config)
-                .then_some(OPENAI_KEY_ORIGIN_MISMATCH_NOTICE),
+            origin_notice.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -748,7 +748,7 @@ impl AppState {
         }
         next.translation_provider = effective_config.clone();
 
-        let factory = self.translator_factory(&effective_config);
+        let factory = self.translator_factory();
         let model_bin_path = match &effective_config {
             TranslationProviderConfig::LocalModel { model_id, .. } => {
                 Some(self.models_root_dir.join(model_id).join("model.bin"))
@@ -923,12 +923,22 @@ impl AppState {
 
     /// Writes back the previous values of a failed secret update. Failures are logged with a
     /// fixed message (never the value or the key name) and do not stop the remaining entries.
+    ///
+    /// `backup[0]` is the updated secret, the rest are its dependents
+    /// ([`ProviderSecretKind::dependent_refs_to_clear`], e.g. the OpenAI-compatible key's origin
+    /// record or the GAS bearer token). If the updated secret cannot be restored, its new value
+    /// stays, so the dependents are cleared instead of restored: an old origin record (or an old
+    /// bearer token) is never paired with the new value (fail closed).
     async fn restore_secrets(&self, backup: Vec<(SecretRef, Option<Secret>)>) {
-        for (secret_ref, old) in backup {
+        let mut primary_restored = true;
+        for (index, (secret_ref, old)) in backup.into_iter().enumerate() {
             let restored = match old {
-                Some(value) => self.set_secret(secret_ref, value).await,
-                None => self.delete_secret(secret_ref).await,
+                Some(value) if primary_restored => self.set_secret(secret_ref, value).await,
+                _ => self.delete_secret(secret_ref).await,
             };
+            if index == 0 && restored.is_err() {
+                primary_restored = false;
+            }
             if restored.is_err() {
                 eprintln!(
                     "warning: failed to restore a previous provider secret after a failed update; \
@@ -967,7 +977,7 @@ impl AppState {
             return Ok(());
         }
         self.translator_manager
-            .switch_provider(config.clone(), self.translator_factory(config))
+            .switch_provider(config.clone(), self.translator_factory())
             .await
             .map_err(|err| format!("failed to switch translation provider: {err}"))?;
         *self.translator_status.write().await = TranslatorStatusDto::Ok;
@@ -1222,8 +1232,9 @@ impl AppState {
     async fn persist_settings_async(&self, settings: AppSettings) -> Result<(), String> {
         if self.settings_save_blocked {
             return Err(
-                "settings cannot be saved because the existing settings file could not \
-                        be read or backed up; fix the file and restart Kotoha"
+                "settings cannot be saved in this session because the existing settings file \
+                 must be kept unchanged (see the notice in the settings window); resolve it and \
+                 restart Kotoha"
                     .to_owned(),
             );
         }
@@ -1466,16 +1477,36 @@ fn secret_task_failed() -> CoreError {
     CoreError::SecretStore("secret store task failed".to_owned())
 }
 
-fn build_composite_factory(
+/// The app's [`TranslatorFactory`]: local models through [`LocalNmtTranslatorFactory`], every
+/// other provider through an [`HttpTranslatorFactory`] whose secrets are an
+/// [`OriginBoundSecrets`] view built for the very config passed to [`TranslatorFactory::create`].
+///
+/// The origin check therefore always runs against the config the translator is built for, never
+/// against a config captured earlier (a factory built for one `base_url` cannot hand the key to
+/// another).
+struct OriginBoundTranslatorFactory {
+    local_factory: LocalNmtTranslatorFactory,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl TranslatorFactory for OriginBoundTranslatorFactory {
+    fn create(&self, config: &TranslationProviderConfig) -> Result<Arc<dyn Translator>, CoreError> {
+        if matches!(config, TranslationProviderConfig::LocalModel { .. }) {
+            return self.local_factory.create(config);
+        }
+        let view = OriginBoundSecrets::new(self.secrets.clone(), config);
+        HttpTranslatorFactory::with_secret_store(Arc::new(view)).create(config)
+    }
+}
+
+fn build_translator_factory(
     models_root_dir: &Path,
     secrets: Arc<dyn SecretStore>,
-    config: &TranslationProviderConfig,
-) -> CompositeTranslatorFactory {
-    let local_factory = LocalNmtTranslatorFactory::new(models_root_dir);
-    let http_factory = HttpTranslatorFactory::with_secret_store(Arc::new(OriginBoundSecrets::new(
-        secrets, config,
-    )));
-    CompositeTranslatorFactory::new(local_factory, http_factory)
+) -> OriginBoundTranslatorFactory {
+    OriginBoundTranslatorFactory {
+        local_factory: LocalNmtTranslatorFactory::new(models_root_dir),
+        secrets,
+    }
 }
 
 fn resolve_default_glossary_dir(data_root: &Path) -> PathBuf {
