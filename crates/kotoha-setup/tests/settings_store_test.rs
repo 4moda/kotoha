@@ -9,7 +9,7 @@ use std::fs;
 use common::unique_temp_dir;
 use kotoha_core::domain::{
     CoreError, GlossarySettings, LanguageCode, ProviderSecretKind, Secret, SecretRef, SecretStore,
-    SecretWriter, TranslationProviderConfig,
+    SecretWriter, TranslationProviderConfig, MAX_SECRET_KEY_LEN,
 };
 use kotoha_core::infrastructure::InMemorySecretStore;
 use kotoha_setup::{
@@ -547,6 +547,175 @@ fn failed_secret_migration_starts_with_defaults_and_asks_to_re_enter_keys() {
             .contains("PLAINTEXT-MIGRATION-FAIL"),
         "the backup must not contain the legacy key"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Memory-only writer that reports, like the app's keychain fallback, that it does not persist.
+#[derive(Debug, Default)]
+struct VolatileWriter(InMemorySecretStore);
+
+impl SecretStore for VolatileWriter {
+    fn resolve(&self, secret_ref: &SecretRef) -> Result<Secret, CoreError> {
+        self.0.resolve(secret_ref)
+    }
+}
+
+impl SecretWriter for VolatileWriter {
+    fn set(&self, secret_ref: &SecretRef, value: Secret) -> Result<(), CoreError> {
+        self.0.set(secret_ref, value)
+    }
+
+    fn delete(&self, secret_ref: &SecretRef) -> Result<(), CoreError> {
+        self.0.delete(secret_ref)
+    }
+
+    fn persists_across_restarts(&self) -> bool {
+        false
+    }
+}
+
+/// `true` if the file at `path` still has exactly the bytes `original` (never prints them).
+fn file_is_unchanged(path: &std::path::Path, original: &[u8]) -> bool {
+    fs::read(path).is_ok_and(|now| now == original)
+}
+
+fn write_legacy(root: &std::path::Path, provider: serde_json::Value) -> FileSettingsStore {
+    let _ = fs::remove_dir_all(root);
+    fs::create_dir_all(root).unwrap();
+    let store = FileSettingsStore::in_dir(root);
+    let mut doc = serde_json::to_value(AppSettings::default()).unwrap();
+    doc["translation_provider"] = provider;
+    fs::write(store.path(), doc.to_string()).unwrap();
+    store
+}
+
+#[test]
+fn legacy_file_is_kept_when_the_secret_store_does_not_persist() {
+    let root = unique_temp_dir("kotoha_settings_legacy_volatile");
+    let store = write_legacy(
+        &root,
+        serde_json::json!({
+            "type": "deep_l", "api_key": "PLAINTEXT-VOLATILE",
+            "use_free_endpoint": true, "timeout_ms": 1000
+        }),
+    );
+    let original = fs::read(store.path()).unwrap();
+
+    let secrets = VolatileWriter::default();
+    let outcome = store.load_or_recover(&secrets);
+    // Usable for this session, but the file keeps the only durable copy.
+    assert!(secrets.is_configured(&SecretRef::deepl_api_key()));
+    assert!(matches!(
+        outcome.settings.translation_provider,
+        TranslationProviderConfig::DeepL { .. }
+    ));
+    assert!(!outcome.save_blocked, "saving stays possible");
+    let notice = outcome.notice.expect("retention notice");
+    assert!(!notice.contains("PLAINTEXT-VOLATILE"));
+    assert!(
+        file_is_unchanged(store.path(), &original),
+        "the settings file must be left unchanged"
+    );
+    assert!(backups_in(&root).is_empty());
+
+    // A save of the same provider writes the legacy field back verbatim.
+    let mut changed = outcome.settings;
+    changed.hotwords_score = 2.0;
+    changed.translation_provider = TranslationProviderConfig::DeepL {
+        use_free_endpoint: false,
+        timeout_ms: 2000,
+    };
+    store
+        .save(&changed)
+        .expect("same provider type can be saved");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();
+    assert!(
+        saved["translation_provider"]["api_key"] == serde_json::json!("PLAINTEXT-VOLATILE"),
+        "the legacy field must be kept verbatim"
+    );
+    assert!(
+        (saved["hotwords_score"].as_f64().unwrap() - 2.0).abs() < f64::EPSILON,
+        "other settings must be saved"
+    );
+    assert!(backups_in(&root).is_empty());
+
+    // Another provider type would orphan the field: refused before writing.
+    let after_save = fs::read(store.path()).unwrap();
+    let mut other = changed;
+    other.translation_provider = TranslationProviderConfig::GasWebhook { timeout_ms: 1000 };
+    assert!(store.ensure_preserves_legacy_secrets(&other).is_err());
+    let err = store
+        .save(&other)
+        .expect_err("another provider type is refused");
+    assert!(err.to_string().contains("older version of Kotoha"));
+    assert!(
+        file_is_unchanged(store.path(), &after_save),
+        "a refused save must not touch the file"
+    );
+    assert!(store.retains_legacy_secret(ProviderSecretKind::DeepLApiKey));
+    assert!(!store.retains_legacy_secret(ProviderSecretKind::GasBearerToken));
+
+    // Reloading with a persistent store migrates and lifts the restriction.
+    let durable = InMemorySecretStore::new();
+    let outcome = store.load_or_recover(&durable);
+    assert!(!outcome.save_blocked);
+    assert!(durable.is_configured(&SecretRef::deepl_api_key()));
+    assert!(!fs::read_to_string(store.path())
+        .unwrap()
+        .contains("PLAINTEXT-VOLATILE"));
+    store.save(&other).expect("no restriction after migration");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn over_long_legacy_values_are_not_migrated_and_the_file_is_kept() {
+    let root = unique_temp_dir("kotoha_settings_legacy_over_cap");
+    let store = write_legacy(
+        &root,
+        serde_json::json!({
+            "type": "gas_webhook",
+            "endpoint_url": "https://script.google.com/macros/s/FITS/exec",
+            "bearer_token": "T".repeat(MAX_SECRET_KEY_LEN + 1),
+            "timeout_ms": 1000
+        }),
+    );
+    let original = fs::read(store.path()).unwrap();
+
+    let secrets = InMemorySecretStore::new();
+    let outcome = store.load_or_recover(&secrets);
+    // Nothing at all is migrated, not even the value that fits.
+    for kind in ProviderSecretKind::ALL {
+        assert!(!secrets.is_configured(&kind.secret_ref()));
+    }
+    assert!(outcome.save_blocked);
+    let notice = outcome.notice.expect("over-long notice");
+    assert!(
+        !notice.contains("TTTT"),
+        "the notice must not echo the value"
+    );
+    assert!(
+        file_is_unchanged(store.path(), &original),
+        "the settings file must be left unchanged"
+    );
+    assert!(backups_in(&root).is_empty());
+
+    // Exactly the cap is migrated and the file rewritten.
+    let store = write_legacy(
+        &root,
+        serde_json::json!({
+            "type": "gas_webhook",
+            "endpoint_url": "https://script.google.com/macros/s/FITS/exec",
+            "bearer_token": "T".repeat(MAX_SECRET_KEY_LEN),
+            "timeout_ms": 1000
+        }),
+    );
+    let outcome = store.load_or_recover(&secrets);
+    assert!(!outcome.save_blocked);
+    assert!(secrets.is_configured(&SecretRef::gas_bearer_token()));
+    assert!(!fs::read_to_string(store.path()).unwrap().contains("TTTT"));
 
     let _ = fs::remove_dir_all(&root);
 }

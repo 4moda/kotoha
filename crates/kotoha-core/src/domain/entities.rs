@@ -809,6 +809,10 @@ impl TranslationProviderConfig {
 /// that disagrees could be tricked into reporting the wrong host. Any authority containing a
 /// character outside `[A-Za-z0-9.\-:\[\]]` (userinfo `@`, `\`, `%`, whitespace, control
 /// characters, ...) is therefore treated as unparseable.
+///
+/// Apart from ASCII lower-casing nothing is normalised: an explicit default port (`:443`), a
+/// trailing dot (`host.`) and different IPv6 spellings (`[::1]` vs `[0:0:0:0:0:0:0:1]`) give
+/// different origins. This is intended and fails closed (the key only has to be re-entered).
 #[must_use]
 pub fn url_origin(url: &str) -> Option<String> {
     let trimmed = url.trim().to_ascii_lowercase();

@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use kotoha_core::domain::{
-    all_persisted_secret_refs, openai_key_origin_matches, CoreError, Secret, SecretRef,
+    all_persisted_secret_refs, openai_key_origin_matches, url_origin, CoreError, Secret, SecretRef,
     SecretStore, SecretWriter, TranslationProviderConfig,
 };
 use kotoha_core::infrastructure::InMemorySecretStore;
@@ -30,10 +30,31 @@ pub const SECRETS_NOT_PERSISTED_NOTICE: &str = "The OS keychain is not available
      and the GAS URL are kept in memory only and will not be saved. You will have to re-enter \
      them after restarting Kotoha.";
 
+/// User-safe notice shown when the stored OpenAI-compatible key is not used because the origin
+/// of the current `base_url` cannot be determined (see [`openai_key_origin_mismatch_notice`]).
+pub const OPENAI_KEY_UNRECOGNISED_BASE_URL_NOTICE: &str = "The stored OpenAI-compatible API key \
+     is not used because the server of the current base URL cannot be determined. Check the base \
+     URL before re-entering the API key.";
+
 /// User-safe notice shown when the stored OpenAI-compatible key belongs to another origin.
-pub const OPENAI_KEY_ORIGIN_MISMATCH_NOTICE: &str = "The stored OpenAI-compatible API key was \
-     saved for a different server than the current base URL, so it is not used. Please re-enter \
-     the API key for this server.";
+///
+/// The text is fixed except for the current target origin (`scheme://host[:port]` from
+/// [`url_origin`], so it never carries a path, query or userinfo). Showing it lets the user
+/// notice a `base_url` changed behind their back before re-entering the key. The key itself is
+/// never part of the notice.
+#[must_use]
+pub fn openai_key_origin_mismatch_notice(base_url: &str) -> String {
+    url_origin(base_url).map_or_else(
+        || OPENAI_KEY_UNRECOGNISED_BASE_URL_NOTICE.to_owned(),
+        |origin| {
+            format!(
+                "The stored OpenAI-compatible API key was saved for a different server, so it \
+                 is not sent to the current server {origin}. Re-enter the API key only if you \
+                 trust {origin}; if you did not change the base URL yourself, check it first."
+            )
+        },
+    )
+}
 
 /// Failure classes of a [`KeychainBackend`]. Deliberately carries no platform message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +232,10 @@ impl SecretWriter for AppSecretStore {
         }
         self.cache.delete(secret_ref)
     }
+
+    fn persists_across_restarts(&self) -> bool {
+        self.is_persistent()
+    }
 }
 
 /// Read-only view of a [`SecretStore`] used to build translators for one provider config.
@@ -218,6 +243,10 @@ impl SecretWriter for AppSecretStore {
 /// The OpenAI-compatible API key is only handed out when the origin recorded with it
 /// (`translation.openai_compatible.api_key_origin`) equals the origin of the config's
 /// `base_url`; otherwise it reads as missing. Every other secret passes through unchanged.
+///
+/// The decision is made for the `config` given to [`Self::new`], so a view must be built for
+/// the very config a translator is created from (the app's factory builds one per
+/// `TranslatorFactory::create` call) and never reused for another config.
 #[derive(Debug)]
 pub struct OriginBoundSecrets {
     inner: Arc<dyn SecretStore>,

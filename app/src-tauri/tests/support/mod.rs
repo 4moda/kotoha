@@ -18,6 +18,8 @@ pub struct FakeKeychain {
     unavailable: AtomicBool,
     /// Writes (set / delete) that still succeed; `usize::MAX` means unlimited.
     write_budget: AtomicUsize,
+    /// Per-entry write budgets: writes to the entry succeed this many more times, then fail.
+    key_write_budgets: Mutex<HashMap<String, usize>>,
 }
 
 impl FakeKeychain {
@@ -39,6 +41,15 @@ impl FakeKeychain {
         self.write_budget.store(n, Ordering::SeqCst);
     }
 
+    /// Lets only `n` more writes (set / delete) to the entry `key` succeed; later writes to it
+    /// fail while other entries keep working.
+    pub fn fail_writes_to_after(&self, key: &str, n: usize) {
+        self.key_write_budgets
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), n);
+    }
+
     pub fn get_raw(&self, key: &str) -> Option<String> {
         self.entries.lock().unwrap().get(key).cloned()
     }
@@ -50,9 +61,15 @@ impl FakeKeychain {
             .insert(key.to_owned(), value.to_owned());
     }
 
-    fn take_write(&self) -> Result<(), KeychainError> {
+    fn take_write(&self, key: &str) -> Result<(), KeychainError> {
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(KeychainError::Unavailable);
+        }
+        if let Some(left) = self.key_write_budgets.lock().unwrap().get_mut(key) {
+            if *left == 0 {
+                return Err(KeychainError::Entry);
+            }
+            *left -= 1;
         }
         self.write_budget
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| match left {
@@ -74,13 +91,13 @@ impl KeychainBackend for FakeKeychain {
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), KeychainError> {
-        self.take_write()?;
+        self.take_write(key)?;
         self.insert_raw(key, value);
         Ok(())
     }
 
     fn delete(&self, key: &str) -> Result<(), KeychainError> {
-        self.take_write()?;
+        self.take_write(key)?;
         self.entries.lock().unwrap().remove(key);
         Ok(())
     }
