@@ -57,7 +57,7 @@ async fn app_state_serializes_runtime_snapshot_matching_tauri_bridge_ts() {
     assert_eq!(json["overlay_visible"], true);
     assert_eq!(json["wizard_completed"], false);
 
-    assert_eq!(json["glossary"]["profiles"][0]["id"], "my-profile");
+    assert_eq!(json["glossary"]["profiles"][0]["id"], "my-profile-en-ja");
     assert_eq!(json["glossary"]["profiles"][0]["name"], "My Profile");
     assert_eq!(json["glossary"]["profiles"][0]["src_lang"], "en");
     assert_eq!(json["glossary"]["profiles"][0]["tgt_lang"], "ja");
